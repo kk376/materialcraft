@@ -26,7 +26,7 @@ serde_json = { workspace = true }
 log = { workspace = true }
 base64 = "0.22"
 image = { workspace = true }
-zip = { workspace = true }
+craft-zip = { workspace = true }
 unicode-normalization = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
@@ -50,3 +50,7 @@ tempfile = "3"
 eframe = { workspace = true, features = ["x11"] }
 # Offscreen renders of the real UI (tests/snapshot.rs).
 egui_kittest = { workspace = true, features = ["wgpu", "snapshot", "eframe"] }
+
+[dev-dependencies]
+craft-zip = { workspace = true, features = ["test-support"] }
+zip = { workspace = true }
