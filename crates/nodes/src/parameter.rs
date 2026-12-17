@@ -3,7 +3,7 @@ use materialcraft_core::Value;
 use std::collections::BTreeMap;
 
 /// How many slider spans the hard limit extends past each end of a parameter's range
-const HARD_SPAN: f32 = 16.0;
+pub(super) const HARD_SPAN: f32 = 16.0;
 
 /// Native channel controls also accept a single grayscale function result.
 /// Other vector parameters keep their exact function output type.
@@ -62,8 +62,7 @@ pub fn clamp_params(definition: &NodeDefinition, params: &mut BTreeMap<String, V
                 | ("fx_map", "roughness" | "opacity" | "tiling_region")
         );
         let ranged = parameter.min < parameter.max && !unbounded && (definition.id, parameter.id) != ("uniform", "color");
-        let span = parameter.max - parameter.min;
-        let (lo, hi) = if ranged { (parameter.min - HARD_SPAN * span, parameter.max + HARD_SPAN * span) } else { (f32::MIN, f32::MAX) };
+        let (lo, hi) = if ranged { parameter.hard_limits() } else { (f32::MIN, f32::MAX) };
 
         // The default's component at `index`, or 0 for a different variant
         let fallback = |index: usize| match &parameter.default {

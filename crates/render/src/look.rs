@@ -1,5 +1,5 @@
 use materialcraft_geom::glam::Vec3;
-use materialcraft_geom::view::{HeightTechnique, MaterialParameter, MaterialValue, MeshInfo, ParameterKind, Shader, View3d};
+use materialcraft_geom::view::{HeightTechnique, MaterialParameter, MaterialValue, MeshInfo, ParameterKind, SceneMaterial, Shader, View3d};
 
 /// The material model's values for one frame: what the shader uses wherever the material has no
 /// image for a channel, and which channels are switched on
@@ -53,25 +53,51 @@ pub struct Look {
     pub opacity_map: bool,
     pub normal_map: bool,
     pub ambient_occlusion_map: bool,
+    /// The scattering and scattering color outputs drive the subsurface weight and color (the
+    /// view's Enable SSS)
+    pub scattering_map: bool,
+    pub scattering_color_map: bool,
 }
 
 impl Look {
     /// The look of a view's material
     pub fn of(view: &View3d) -> Look {
-        let number = |id: &str| match value(view, id) {
+        Self::for_material(view, None)
+    }
+
+    pub(crate) fn for_material(view: &View3d, added: Option<&SceneMaterial>) -> Look {
+        let (shader, material, disabled) = match added {
+            Some(added) => (added.shader, &added.material, &added.disabled),
+            None => (view.shader, &view.material, &view.disabled),
+        };
+
+        // Unsupported channels use shader defaults, disabled channels contribute their neutral value
+        let value = |id: &str| {
+            let Some(parameter) = MaterialParameter::of(id) else { return MaterialValue::Number(0.0) };
+            if !parameter.applies_to(shader) {
+                return parameter.kind.default();
+            }
+
+            if disabled.contains(id) {
+                return absent(parameter);
+            }
+
+            material.get(id).copied().and_then(|value| parameter.kind.accepted(value)).unwrap_or_else(|| parameter.kind.default())
+        };
+        let number = |id: &str| match value(id) {
             MaterialValue::Number(number) => number,
             _ => 0.0,
         };
-        let color = |id: &str| match value(view, id) {
+        let color = |id: &str| match value(id) {
             MaterialValue::Color(color) => Vec3::from(color),
             _ => Vec3::ZERO,
         };
-        let map = |id: &str| view.uses(id);
+        let map = |id: &str| !disabled.contains(id) && MaterialParameter::of(id).is_some_and(|parameter| parameter.applies_to(shader));
 
         Look {
-            shader: view.shader,
+            shader,
             mesh_info: view.mesh_info,
-            parallax: view.displacement && view.uses("height") && view.shader.shows_height() && view.technique == HeightTechnique::Parallax,
+            parallax: view.displacement && map("height") && shader.shows_height() && view.technique == HeightTechnique::Parallax,
             base_weight: number("baseWeight"),
             base_color: color("baseColor"),
             metalness: number("baseMetalness"),
@@ -111,6 +137,8 @@ impl Look {
             opacity_map: map("geometryOpacity"),
             normal_map: map("geometryNormal"),
             ambient_occlusion_map: map("ambientOcclusion"),
+            scattering_map: view.sss && map("subsurfaceWeight"),
+            scattering_color_map: view.sss && map("subsurfaceColor"),
         }
     }
 }
@@ -119,23 +147,6 @@ impl Default for Look {
     fn default() -> Self {
         Look::of(&View3d::default())
     }
-}
-
-/// What the shader reads for a parameter: its value while it is switched on, the value that
-/// leaves the surface without it while it is switched off, and its default in a shader that
-/// does not have it
-fn value(view: &View3d, id: &str) -> MaterialValue {
-    let Some(parameter) = MaterialParameter::of(id) else { return MaterialValue::Number(0.0) };
-
-    if !parameter.applies_to(view.shader) {
-        return parameter.kind.default();
-    }
-
-    if view.disabled.contains(id) {
-        return absent(parameter);
-    }
-
-    view.value(id).unwrap_or_else(|| parameter.kind.default())
 }
 
 /// The value that reads as "this channel is not there"

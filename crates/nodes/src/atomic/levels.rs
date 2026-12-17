@@ -1,7 +1,10 @@
+mod levels_curve;
+
 use super::ATOMIC;
 use super::input_resize::{InputResize, resized_input};
 use crate::{CookContext, CookResult, NodeDefinition, node};
 use craft_texture::{Image, Kind};
+pub use levels_curve::LevelsCurve;
 use materialcraft_core::{OutputFormat, Value};
 
 pub(super) fn definition() -> NodeDefinition {
@@ -21,14 +24,44 @@ pub(super) fn definition() -> NodeDefinition {
 
 fn levels(context: &CookContext) -> CookResult {
     let image = resized_input(context, 0, InputResize::Levels).unwrap_or_else(|| Image::filled(context.w, context.h, Kind::Gray, [0.0; 4]));
+    let ranges = ranges(context, image.is_gray());
+    let clamp = context.b("clamp_intermediate");
+    if let Some(pixels) = image.gray_data() {
+        let maximum = if context.input_formats.first() == Some(&OutputFormat::U8) { u8::MAX as usize } else { u16::MAX as usize };
+        // A large stored plane visits each possible level many times. Build its curve once.
+        let table: Vec<_> = if image.integer_sampling() && pixels.len() >= 4 * (maximum + 1) {
+            (0..=maximum).map(|level| ranges[0].map(level as f32 / maximum as f32, clamp)).collect()
+        } else {
+            Vec::new()
+        };
+        let width = image.width() as usize;
+        return Ok(vec![Image::gray(image.width(), image.height(), |x, y| {
+            let value = pixels[y as usize * width + x as usize];
+            if !table.is_empty() {
+                let level = (value * maximum as f32).round() as usize;
+                // External and filtered inputs can carry values between stored levels, or a signed zero.
+                if level <= maximum && (level as f32 / maximum as f32).to_bits() == value.to_bits() {
+                    return table[level];
+                }
+            }
+            ranges[0].map(value, clamp)
+        })]);
+    }
+    Ok(vec![image.map(image.kind(), |pixel| std::array::from_fn(|c| ranges[c].map(pixel[c], clamp)))])
+}
+
+pub(super) fn resolved_curve(context: &CookContext<'_>, kind: Kind) -> LevelsCurve {
+    LevelsCurve { ranges: ranges(context, kind == Kind::Gray), channels: kind.channels(), clamp: context.b("clamp_intermediate") }
+}
+
+fn ranges(context: &CookContext<'_>, gray: bool) -> [ChannelRange; 4] {
     let control = |name| {
-        if image.is_gray()
-            && let Some(Value::Float(level)) = context.value(name)
-        {
+        if gray && let Some(Value::Float(level)) = context.value(name) {
             return [*level; 4];
         }
+
         let rgba = context.v4(name);
-        if image.is_gray() { [(rgba[0] + rgba[1] + rgba[2]) / 3.0; 4] } else { rgba }
+        if gray { [(rgba[0] + rgba[1] + rgba[2]) / 3.0; 4] } else { rgba }
     };
     let endpoint = |name| {
         let values = control(name);
@@ -42,21 +75,21 @@ fn levels(context: &CookContext) -> CookResult {
     let high = endpoint("in_high");
     let output_low = endpoint("out_low");
     let output_high = endpoint("out_high");
-    let clamp = context.b("clamp_intermediate");
-
-    let ranges: [_; 4] = std::array::from_fn(|c| ChannelRange::new(low[c], mid[c], high[c], output_low[c], output_high[c]));
-    Ok(vec![image.map(image.kind(), |pixel| std::array::from_fn(|c| ranges[c].map(pixel[c], clamp)))])
+    std::array::from_fn(|c| ChannelRange::new(low[c], mid[c], high[c], output_low[c], output_high[c]))
 }
 
 pub fn levels_fn(v: f32, in_low: f32, in_mid: f32, in_high: f32, out_low: f32, out_high: f32) -> f32 {
     ChannelRange::new(in_low, in_mid, in_high, out_low, out_high).map(v, true)
 }
 
+#[derive(Clone)]
 struct ChannelRange {
     in_low: f32,
     scale: f32,
     gamma: f32,
     out_low: f32,
+    // Keep the original endpoint when the device replaces only the lower one
+    out_high: f32,
     out_span: f32,
 }
 
@@ -69,7 +102,7 @@ impl ChannelRange {
         let scale = if scale.is_subnormal() { 0.0_f32.copysign(scale) } else { scale };
         let mid = if in_mid.is_finite() { in_mid.clamp(0.0, 1.0) } else { 0.5 };
         let gamma = if mid <= 0.5 { (9.0 - 16.0 * mid).recip() } else { 16.0 * mid - 7.0 };
-        Self { in_low, scale, gamma, out_low, out_span: out_high - out_low }
+        Self { in_low, scale, gamma, out_low, out_high, out_span: out_high - out_low }
     }
 
     fn map(&self, value: f32, clamp: bool) -> f32 {

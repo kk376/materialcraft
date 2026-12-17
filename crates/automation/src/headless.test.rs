@@ -4,6 +4,43 @@ mod end_merge_tests {
     use serde_json::json;
 
     #[test]
+    fn headless_png_renders_the_material_assigned_to_a_mesh_group() {
+        let session = materialcraft_engine::new_session();
+        let mut headless = Headless::new(session, Filesystem::Denied);
+        let options = RenderOptions { width: Some(48), height: Some(48), ..RenderOptions::default() };
+        headless.command_run("view.3d", json!({"scene": "cube"})).unwrap();
+        let baseline = headless.render_png(&options).unwrap().png;
+
+        let added = headless.command_run("view.3d.material.add", json!({"name": "Paint"})).unwrap();
+        headless
+            .command_run(
+                "view.3d",
+                json!({"materialIndex": added["materialIndex"], "parts": ["Cube"], "shader": "unlit", "material": {"baseColor": [1.0, 0.0, 0.0]}}),
+            )
+            .unwrap();
+        let painted = headless.render_png(&options).unwrap().png;
+
+        assert_ne!(painted, baseline, "the added material must reach the headless render");
+    }
+
+    #[test]
+    fn vertex_color_diagnostic_displays_the_imported_obj_colors() {
+        let mut headless = Headless::new(materialcraft_engine::new_session(), Filesystem::Denied);
+        let options = RenderOptions { width: Some(48), height: Some(48), ..RenderOptions::default() };
+        headless.command_run("view.3d", json!({"diagnosticMode": "vertexColors"})).unwrap();
+        let mut render = |rgb: &str| {
+            let obj = format!("v -1 -1 0 {rgb}\nv 1 -1 0 {rgb}\nv 0 1 0 {rgb}\nf 1 2 3\n");
+            headless.session.load_mesh_bytes("color.obj", obj.as_bytes()).unwrap();
+            headless.render_png(&options).unwrap().png
+        };
+
+        let red = render("1 0 0");
+        let blue = render("0 0 1");
+
+        assert!(red != blue, "the diagnostic must distinguish the two vertex colors");
+    }
+
+    #[test]
     fn linked_material_source_opens_as_sbs_with_a_mcraft_name() {
         use materialcraft_engine::{Session, core::Package, file_cmds};
 
@@ -104,4 +141,49 @@ mod end_merge_tests {
         assert_ne!(headless.scene.as_ref().unwrap().1.mesh.positions, first_positions);
         assert!(previous_mesh.upgrade().is_none(), "the previous headless scene must be released");
     }
+}
+
+#[test]
+fn workspace_saves_check_the_resolved_destination_before_creating_files() {
+    use crate::{AuthorizedWorkspace, Headless};
+
+    let assets = std::env::current_exe().unwrap().with_file_name("assets");
+    std::fs::create_dir_all(&assets).unwrap();
+    let bundled = tempfile::tempdir_in(assets).unwrap();
+    let workspace = AuthorizedWorkspace::new(None, Some(bundled.path())).unwrap();
+    let mut app = Headless::confined(materialcraft_engine::new_session(), workspace);
+    app.command_run("graph.rename", serde_json::json!({"name": "Edited"})).unwrap();
+
+    let error = app.save(Some("nested/copy.sbs")).unwrap_err();
+
+    assert!(error.to_string().contains("read-only"), "{error}");
+    assert!(!bundled.path().join("nested").exists());
+    assert!(app.session.modified);
+    assert!(app.session.path.is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn workspace_save_preserves_a_bundled_package_symlink() {
+    use crate::{AuthorizedWorkspace, Headless};
+
+    let assets = std::env::current_exe().unwrap().with_file_name("assets");
+    std::fs::create_dir_all(&assets).unwrap();
+    let bundled = tempfile::tempdir_in(assets).unwrap();
+    let user_library = tempfile::tempdir().unwrap();
+    let original = user_library.path().join("source.mcraft");
+    std::fs::write(&original, b"user package").unwrap();
+    let installed_link = bundled.path().join("source.mcraft");
+    std::os::unix::fs::symlink(&original, &installed_link).unwrap();
+    let workspace = AuthorizedWorkspace::new(None, Some(bundled.path())).unwrap();
+    let mut app = Headless::confined(materialcraft_engine::new_session(), workspace);
+    app.command_run("graph.rename", serde_json::json!({"name": "Edited"})).unwrap();
+
+    let error = app.save(Some("source.mcraft")).unwrap_err();
+
+    assert!(error.to_string().contains("read-only"), "{error}");
+    assert_eq!(std::fs::read_link(installed_link).unwrap(), original);
+    assert_eq!(std::fs::read(original).unwrap(), b"user package");
+    assert!(app.session.modified);
+    assert!(app.session.path.is_none());
 }

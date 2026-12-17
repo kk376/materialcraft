@@ -55,6 +55,66 @@ fn valid_view_updates_still_apply_and_return_the_complete_settings() {
 }
 
 #[test]
+fn assigning_an_unsupported_mesh_group_keeps_the_previous_assignment() {
+    let mut session = new_session();
+    let mut obj = String::from("v 0 0 0\nv 1 0 0\nv 0 1 0\n");
+    for group in 1..=65 {
+        obj.push_str(&format!("usemtl part{group}\nf 1 2 3\n"));
+    }
+    session.load_mesh_bytes("groups.obj", obj.as_bytes()).unwrap();
+    let added = execute(&mut session, "view.3d.material.add", &json!({})).unwrap();
+    let assign = |part: &str| json!({"materialIndex": added["materialIndex"], "parts": [part]});
+    execute(&mut session, "view.3d", &assign("part64")).unwrap();
+    let before = session.view3d.clone();
+
+    let result = execute(&mut session, "view.3d", &assign("part65"));
+
+    assert!(result.is_err(), "an unsupported group must not be reported as painted");
+    assert_eq!(session.view3d, before);
+}
+
+#[test]
+fn switching_scenes_rejects_an_edit_to_a_material_of_the_old_mesh() {
+    let mut session = new_session();
+    let added = execute(&mut session, "view.3d.material.add", &json!({"name": "Paint"})).unwrap();
+    let before = session.view3d.clone();
+
+    let result = execute(&mut session, "view.3d", &json!({"scene": "torus", "materialIndex": added["materialIndex"], "shader": "unlit"}));
+
+    assert!(result.is_err(), "the requested material will no longer exist on the new mesh");
+    assert_eq!(session.view3d, before);
+}
+
+#[test]
+fn reset_material_rejects_an_invalid_index_without_resetting_the_default() {
+    let mut session = new_session();
+    execute(&mut session, "view.3d", &json!({"shader": "unlit"})).unwrap();
+    let before = session.view3d.clone();
+
+    let result = execute(&mut session, "view.3d.resetMaterial", &json!({"materialIndex": "bad index"}));
+
+    assert!(result.is_err());
+    assert_eq!(session.view3d, before);
+}
+
+#[test]
+fn large_finite_renderer_settings_clamp_before_conversion_to_f32() {
+    use materialcraft_engine::View3d;
+
+    for (field, huge, limit) in
+        [("ambientOcclusionOpacity", 1e39, 1.0), ("groundHeight", 1e39, f64::from(*View3d::GROUND_HEIGHT.end())), ("groundShadowIntensity", -1e39, 0.0)]
+    {
+        let mut session = new_session();
+        let mut params = serde_json::Map::new();
+        params.insert(field.to_owned(), json!(huge));
+
+        let result = execute(&mut session, "view.3d", &params.into()).unwrap();
+
+        assert_eq!(result[field].as_f64(), Some(limit), "{field}");
+    }
+}
+
+#[test]
 fn the_2d_view_starts_showing_srgb_values_of_all_channels_with_the_zoom_kept() {
     let session = new_session();
     let view = serde_json::to_value(&session.view2d).unwrap();
@@ -331,7 +391,7 @@ fn large_render_counts_clamp_before_narrowing() {
 
     let view = execute(&mut session, "view.3d", &json!({"samples": 4_294_967_297_u64, "ambientOcclusion": 4_294_967_296_u64})).unwrap();
 
-    assert_eq!(view["samples"], 4);
+    assert_eq!(view["samples"], materialcraft_engine::View3d::MAX_SAMPLES);
     assert_eq!(view["ambientOcclusion"], 32);
 }
 

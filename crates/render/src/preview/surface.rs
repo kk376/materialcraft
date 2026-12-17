@@ -15,4 +15,7 @@ pub(super) struct Surface {
     pub(super) rough: f32,
     pub(super) metal: f32,
     pub(super) ao: f32,
+    /// Subsurface weight and color at the hit: the material's values, or its scattering outputs
+    pub(super) scattering: f32,
+    pub(super) scattering_color: Vec3,
 }

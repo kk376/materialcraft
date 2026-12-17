@@ -27,7 +27,7 @@ impl crate::Session {
 
     fn load_sources(&mut self, package: &mut Package, pending: Vec<String>) -> Vec<String> {
         read_references(package, pending, |uri, source| {
-            // Only aliases actually read from the catalog are owned by it. A caller can supply its own snapshot.
+            // Track loaded catalog sources without claiming caller-provided snapshots
             self.library_sources.insert(uri.to_owned(), Arc::clone(source));
         })
     }
@@ -42,32 +42,53 @@ impl crate::Session {
         if let Ok(root) = library::root().canonicalize()
             && file.starts_with(&root)
         {
-            // The saved path is canonical. The same file may also be reached through a library symlink.
+            // A canonical saved path can have several catalog aliases
+            let locate = library::package_locator();
             let aliases: Vec<_> = self
                 .library_sources
                 .iter()
-                .filter_map(|(uri, owned)| {
-                    let relative = library::relative_path(uri).ok()?;
-                    (self.linked_sources.get(uri).is_some_and(|source| Arc::ptr_eq(source, owned))
-                        && root.join(relative).canonicalize().ok()?.as_path() == file)
-                        .then(|| uri.clone())
+                .filter(|(uri, owned)| {
+                    self.linked_sources.get(*uri).is_some_and(|source| Arc::ptr_eq(source, owned)) && locate(&root, uri).is_ok_and(|path| path == file)
                 })
+                .map(|(uri, _)| uri.clone())
                 .collect();
+
             if !aliases.is_empty() {
                 let mut registry = Package { dependencies: self.linked_sources.clone(), ..Default::default() };
+                let mut previous_members = Vec::new();
                 for uri in &aliases {
                     registry.dependencies.remove(uri);
+                    let prefix = materialcraft_formats::project::dependency_prefix(uri);
+                    for (name, owned) in self.library_sources.range(prefix.clone()..).take_while(|(name, _)| name.starts_with(&prefix)) {
+                        if registry.dependencies.get(name).is_some_and(|source| Arc::ptr_eq(source, owned)) {
+                            registry.dependencies.remove(name);
+                            previous_members.push((uri, name.clone()));
+                        }
+                    }
                 }
-                // Read the saved bytes in each alias's own directory so nested links and resources keep their base.
+
+                // Keep relative links anchored to the alias's own directory
                 for warning in self.load_sources(&mut registry, aliases.clone()) {
                     self.warn(warning);
                 }
+
+                // Keep the old snapshot when a refreshed alias could not be loaded
+                for (uri, name) in previous_members {
+                    if registry.dependencies.contains_key(uri) && !registry.dependencies.contains_key(&name) {
+                        self.linked_sources.remove(&name);
+                        self.library_sources.remove(&name);
+                        changed.insert(name);
+                    }
+                }
+
                 changed.extend(
                     aliases.into_iter().filter(|uri| registry.dependencies.get(uri).is_some_and(|source| self.linked_sources.get(uri) != Some(source))),
                 );
                 self.linked_sources.extend(registry.dependencies);
+                self.library_installed();
             }
         }
+
         self.refresh_links_from(changed);
     }
 
@@ -94,6 +115,7 @@ impl crate::Session {
         }
 
         self.refresh_links_from(BTreeSet::from([path.to_string()]));
+        self.library_installed();
     }
 }
 
@@ -171,12 +193,19 @@ fn resolve_with_catalog(
             Ok(read) => {
                 warnings.extend(read.warnings);
                 let source = read.pkg;
+                let catalog_source = path.starts_with("sbs://");
                 for (name, dependency) in &source.dependencies {
-                    package.dependencies.entry(name.clone()).or_insert_with(|| dependency.clone());
+                    if let std::collections::btree_map::Entry::Vacant(entry) = package.dependencies.entry(name.clone()) {
+                        entry.insert(Arc::clone(dependency));
+                        if catalog_source {
+                            catalog_read(name, dependency);
+                        }
+                    }
                 }
+
                 pending.extend(references(&source));
                 let source = Arc::new(source);
-                if path.starts_with("sbs://") {
+                if catalog_source {
                     catalog_read(&path, &source);
                 }
                 package.dependencies.insert(path, source);

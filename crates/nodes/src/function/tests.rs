@@ -26,6 +26,33 @@ fn operation(name: &str, arguments: &[Value], setting: Option<Value>) -> Result<
 }
 
 #[test]
+fn pattern_shader_accepts_string_equality_but_not_numeric_operations() {
+    let variables = BTreeMap::from([("name".into(), Value::Text("first".into()))]);
+    let context = EvaluationContext {
+        scope: super::FunctionScope::FxMap,
+        position: [0.5; 2],
+        size: [1.0; 2],
+        images: &[],
+        image_formats: &[],
+        tile: false,
+        variables: &variables,
+    };
+    for op in ["eq", "noteq", "gt", "gteq", "lr", "lreq", "min", "max", "swizzle1"] {
+        let mut graph = FunctionGraph::default();
+        let name = graph.add("get_string", &[], Some(Value::Text("name".into())));
+        let other = graph.add_constant(Value::Text("second".into()));
+        let operands = [name, other];
+        let operands = if op == "swizzle1" { &operands[..1] } else { &operands[..] };
+        graph.output = Some(graph.add(op, operands, None));
+        let program = compile(&graph, 0).unwrap();
+        let accepted = program.evaluate(&context, &mut EvaluationState::default()).is_ok();
+
+        assert_eq!(accepted, matches!(op, "eq" | "noteq"), "{op}");
+        assert_eq!(super::PatternShader::default().program(&program, &context, false).is_some(), accepted, "{op}");
+    }
+}
+
+#[test]
 fn bound_pattern_arithmetic_preserves_nested_arguments_and_shared_random_draws() {
     use super::{FunctionScope, PatternExpression};
     use crate::random::FunctionRandom;
@@ -2962,4 +2989,21 @@ fn pixel_division_keeps_the_original_length_across_vector_and_scalar_calls() {
         let value = compile(&graph, 0).unwrap().evaluate_pixel(&context, &mut EvaluationState::default()).unwrap();
         assert_eq!(value, Value::Float2([expected, 0x3f13_b1cf].map(f32::from_bits)), "constant Z {constant_z}");
     }
+}
+
+#[test]
+fn large_straight_line_and_disconnected_nodes_do_not_spend_the_loop_or_call_expansion_budget() {
+    let mut graph = FunctionGraph::constant(Value::Float(-0.375));
+    let first = graph.output.unwrap();
+    let id = graph.add("abs", &[first], None);
+    let mut template = graph.nodes.last().unwrap().clone();
+    // Build a long connected expression followed by a still larger disconnected canvas.
+    let tail = id + 55_000;
+    for next in id + 1..=140_000 {
+        template.id = next;
+        template.inputs[0] = Some(next - 1);
+        graph.nodes.push(template.clone());
+    }
+    graph.output = Some(tail);
+    assert_eq!(evaluate(&graph, &BTreeMap::new()).unwrap(), Value::Float(0.375));
 }

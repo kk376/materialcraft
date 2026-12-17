@@ -29,8 +29,9 @@ pub fn token_file(port: u16) -> PathBuf {
     std::env::temp_dir().join(format!("materialcraft-control-{port}.token"))
 }
 
-/// The app accepts any environment token of at least 16 characters; generated ones are 64 hex.
-fn validate_token(t: &str) -> Result<(), AutomationError> {
+/// The headless server and its clients accept any token of 16 to 1024 printable ASCII characters; generated ones are
+/// 64 hex. The desktop app's control channel takes only 64 hexadecimal digits (`apps/materialcraft/src/control_server.rs`).
+pub fn validate_token(t: &str) -> Result<(), AutomationError> {
     if (16..=1024).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_graphic()) {
         Ok(())
     } else {
@@ -45,9 +46,16 @@ pub fn generate_token() -> Result<String, AutomationError> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// `MATERIALCRAFT_CONTROL_TOKEN`; an empty (or blank) variable counts as unset, as for every other
+/// variable of the command line (RFC-0018 rule 1.7).
+fn env_token() -> Option<String> {
+    std::env::var(TOKEN_ENV).ok().filter(|t| !t.trim().is_empty())
+}
+
 /// Token for a client of `port`: explicit, else `MATERIALCRAFT_CONTROL_TOKEN`, else the token file.
+/// A blank value counts as not given.
 pub fn client_token(port: u16, supplied: Option<String>) -> Result<String, AutomationError> {
-    let token = match supplied.or_else(|| std::env::var(TOKEN_ENV).ok()) {
+    let token = match supplied.filter(|t| !t.trim().is_empty()).or_else(env_token) {
         Some(t) => t,
         None => {
             let path = token_file(port);
@@ -64,7 +72,7 @@ pub fn client_token(port: u16, supplied: Option<String>) -> Result<String, Autom
 /// [`token_file`] (owner-only on Unix). Returns the token and where it was written. Call it
 /// once the port is bound, so a server that cannot listen never replaces another's token.
 pub fn server_token(port: u16) -> Result<(String, Option<PathBuf>), AutomationError> {
-    if let Ok(t) = std::env::var(TOKEN_ENV) {
+    if let Some(t) = env_token() {
         validate_token(t.trim())?;
         return Ok((t.trim().to_string(), None));
     }
@@ -231,6 +239,16 @@ mod tests {
         assert!(!token_matches(&a, "short"));
         assert!(client_token(1, Some("too short".into())).is_err());
         assert!(client_token(1, Some(format!(" {a}\n"))).is_ok());
+    }
+
+    #[test]
+    fn a_blank_token_counts_as_not_given() {
+        // Whatever the environment holds, a blank supplied token is never validated as a token: it
+        // is either replaced by the fallbacks (and may succeed) or reported as no token at all.
+        if let Err(e) = client_token(1, Some("  ".into())) {
+            let message = e.to_string();
+            assert!(!message.contains("16 to 1024"), "{message}");
+        }
     }
 
     fn scratch(name: &str) -> PathBuf {

@@ -299,6 +299,21 @@ fn unsaved_resources_save_independently_as_sbs_and_mcraft() {
 }
 
 #[test]
+fn unreadable_resource_errors_name_the_requested_import_command() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut session = Session::new(Package::new("Unsaved"));
+
+    for (command, file) in [("file.importBitmap", "missing.png"), ("file.importVector", "missing.SVG")] {
+        let path = directory.path().join(file);
+
+        let error = execute(&mut session, command, &json!({"path": path})).unwrap_err();
+
+        assert!(matches!(&error, materialcraft_engine::EngineError::BadParams { cmd, .. } if cmd == command), "{error}");
+        assert!(session.pkg.resources.is_empty());
+    }
+}
+
+#[test]
 fn vector_import_is_undoable_and_does_not_require_a_graph_or_a_saved_package() {
     let root = std::env::temp_dir().join(format!("materialcraft-vector-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();

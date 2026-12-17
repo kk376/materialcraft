@@ -2,10 +2,7 @@
 
 use crate::image::{Image, linear_to_srgb};
 
-/// Quantize a stored channel, including alpha, to its displayed byte.
-pub fn stored_byte(value: f32) -> u8 {
-    (value.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
-}
+pub use materialcraft_nodes::thumbnail::stored_byte;
 
 /// Interpret a graph channel as sRGB or linear light before displaying it.
 pub fn display_byte(value: f32, srgb: bool) -> u8 {

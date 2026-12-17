@@ -1,6 +1,6 @@
 //! Fixed-point reciprocal used by runtime pixel division.
 
-use super::{EvaluationState, Program, fixed_point::square_fraction, function_call::FunctionCall, returned_product::forwarded, value_type};
+use super::{EvaluationState, ProgramCode, fixed_point::square_fraction, function_call::FunctionCall, returned_product::forwarded, value_type};
 use materialcraft_core::Value;
 use std::collections::BTreeMap;
 
@@ -55,7 +55,7 @@ fn call_origins(call: &mut FunctionCall, index: usize, inputs: &[usize], origins
             );
         }
     }
-    let mut result = identify_products(&mut call.program, bound);
+    let mut result = super::with_call_stack(|| identify_products(&mut call.program, bound));
     for (lane, origin) in result.iter_mut().enumerate() {
         if let Some(Origin::Reciprocal(factor)) = origin {
             factors.results[lane] = Some(*factor);
@@ -70,13 +70,13 @@ fn call_origins(call: &mut FunctionCall, index: usize, inputs: &[usize], origins
 
 /// Track the literal unit numerator and the original divisor through vector lanes and calls.
 /// The caller still evaluates both operands, including assignments and random draws.
-pub(super) fn identify_products(program: &mut Program, mut arguments: BTreeMap<&str, Lanes>) -> Lanes {
+pub(super) fn identify_products(program: &mut ProgramCode, mut arguments: BTreeMap<&str, Lanes>) -> Lanes {
     super::compile::remove_written_arguments(program, &mut arguments);
     let instructions = &mut program.instructions;
     if instructions.iter().any(|op| op.definition.id == "while") {
         // A loop can clear the original divisor while another register still holds its reciprocal.
         for call in instructions.iter_mut().filter_map(|op| op.call.as_mut()) {
-            identify_products(&mut call.program, BTreeMap::new());
+            super::with_call_stack(|| identify_products(&mut call.program, BTreeMap::new()));
         }
         return [None; 4];
     }
@@ -190,6 +190,10 @@ const fn polynomials() -> [Polynomial; 128] {
 }
 
 const POLYNOMIALS: [Polynomial; 128] = polynomials();
+
+pub fn gpu_coefficients() -> [[i32; 3]; 128] {
+    POLYNOMIALS.map(|bin| [bin.quarter_constant, bin.half_slope, bin.curvature])
+}
 
 fn factor(denominator: f32, literal_divisor: bool) -> Option<f32> {
     let bits = denominator.to_bits();

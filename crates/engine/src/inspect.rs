@@ -1,13 +1,38 @@
 //! `session.inspect`: everything an agent needs to verify its work without a screenshot
 
+use craft_texture::Image;
 use serde_json::{Value as J, json};
 
 use crate::Session;
 
+/// Count shared planes only once, without asking for host pixels.
+pub(crate) fn preview_device_images(session: &Session) -> (usize, u64) {
+    let mut planes = std::collections::HashSet::new();
+    let mut bytes = 0u64;
+    for graph in std::iter::once(&session.cooked).chain(session.material_cooked.values()) {
+        for output in graph.nodes.values().flat_map(|node| node.outputs.iter()) {
+            if let materialcraft_eval::NodeOutput::Device(image) = output
+                && image.plane.bytes() != 0
+                && planes.insert(std::sync::Arc::as_ptr(&image.plane).cast::<()>())
+            {
+                bytes = bytes.saturating_add(image.plane.bytes());
+            }
+        }
+    }
+    (planes.len(), bytes)
+}
+
 pub fn session(session: &Session, requested_graph: Option<usize>) -> J {
+    let mut means = session.inspection_means.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let previous = std::mem::take(&mut *means);
     let graph_index = requested_graph.unwrap_or(session.graph);
     let graph = session.pkg.graphs.get(graph_index);
     let cooked = (graph_index == session.graph).then_some(&session.cooked);
+    if let Some(cooked) = cooked {
+        cooked.prepare_preview_means();
+        means.prepare(cooked);
+    }
+    let mut mean = |image: &Image| means.mean(&previous, image);
     let graph_json = graph.map(|graph| {
         let mut result = json!({
             "index": graph_index,
@@ -31,12 +56,13 @@ pub fn session(session: &Session, requested_graph: Option<usize>) -> J {
                 let entry = cooked.and_then(|cooked| cooked.nodes.get(&node.id));
                 let (inputs, outputs) = materialcraft_eval::ports(&session.pkg, graph, node);
                 let node_cooked = entry.map(|entry| json!({
-                        "error": entry.error, "ms": entry.ms, "cached": entry.cached,
+                        "error": entry.error, "ms": entry.ms, "cached": entry.cached, "backend": entry.backend(), "gpu": entry.gpu.as_deref(),
                         "base": entry.base, "baseValues": entry.base_values, "parameters": entry.parameters,
                         "value": entry.outputs.first().and_then(materialcraft_eval::NodeOutput::as_value),
-                        "size": entry.outputs.first().and_then(materialcraft_eval::NodeOutput::as_image).map(|image| [image.width(), image.height()]),
-                        "kind": entry.outputs.first().and_then(materialcraft_eval::NodeOutput::as_image).map(|image| if image.is_gray() { "gray" } else { "color" }),
-                        "mean": entry.outputs.first().and_then(materialcraft_eval::NodeOutput::as_image).map(|image| image.mean()),
+                        "size": entry.outputs.first().and_then(materialcraft_eval::NodeOutput::image_info).map(|(size,_)|size),
+                        "kind": entry.outputs.first().and_then(materialcraft_eval::NodeOutput::image_info).map(|(_,kind)| if kind==craft_texture::Kind::Gray { "gray" } else { "color" }),
+                        "thumbnailOnly": entry.outputs.first().is_some_and(materialcraft_eval::NodeOutput::is_thumbnail),
+                        "mean": entry.outputs.first().and_then(|output| output.preview_mean().or_else(|| output.as_image().map(&mut mean))),
                     }));
                 json!({
                     "id": node.id.0,
@@ -83,7 +109,21 @@ pub fn session(session: &Session, requested_graph: Option<usize>) -> J {
         result
     });
 
+    let (planes, bytes) = preview_device_images(session);
     json!({
+        "previewWork": {
+            "gpuOperations": session.cooked.gpu_work.operations,
+            "hostImageOperations": session.cooked.gpu_work.host_images,
+            "dispatches": session.cooked.gpu_work.dispatches,
+            "inputUploadBytes": session.cooked.gpu_work.input_upload_bytes,
+            "readbackBytes": session.cooked.gpu_work.readback_bytes,
+        },
+        "previewDeviceImages": {"planes": planes, "bytes": bytes,
+            "cacheBudgetBytes": session.cooked.preview_cache.budget(),
+            "cacheAdmissionBytes": session.cooked.preview_cache.admission(),
+            "cacheMissingSamples": session.cooked.preview_cache.missing_samples(),
+            "cacheBytes": session.cooked.preview_cache.bytes(),
+            "cachePlanes": session.cooked.preview_cache.len()},
         "documents": session.inspect_documents(),
         "package": session.has_package().then(|| json!({"name": session.pkg.name, "path": session.path, "modified": session.modified, "folders": session.pkg.folder_paths(), "folderDescriptions": session.pkg.folder_descriptions, "warnings": session.load_warnings, "resources": session.pkg.resources.iter().map(|entry| json!({"name": entry.name, "folder": entry.folder, "file": entry.file, "missing": entry.bytes.is_empty(), "bytes": entry.bytes.len()})).collect::<Vec<_>>()})),
         "graphs": session.pkg.graphs.iter().enumerate().map(|(index, graph)| json!({"index": index, "name": graph.name, "path": graph.sbs_path(), "nodes": graph.nodes.len(), "kind": graph.kind()})).collect::<Vec<_>>(),
@@ -98,10 +138,9 @@ pub fn session(session: &Session, requested_graph: Option<usize>) -> J {
             "assignments": session.material_preview,
             "channels": session.material_preview.sources(&session.pkg).into_iter().map(|(channel, source)| {
                 let image = session.material_image(&source);
-                json!({"channel": channel, "source": source, "size": image.map(|image| [image.width(), image.height()]), "mean": image.map(|image| image.mean())})
+                json!({"channel": channel, "source": source, "size": image.map(|image| [image.width(), image.height()]), "mean": image.map(&mut mean)})
             }).collect::<Vec<_>>(),
         },
-        "previewSize": session.preview_size,
         "camera": session.camera,
         "environment": session.environment,
         "cookMs": session.cooked.ms,
@@ -109,6 +148,7 @@ pub fn session(session: &Session, requested_graph: Option<usize>) -> J {
         "history": session.history(),
         "historyPreferences": session.history_prefs,
         "libraryCachePreferences": session.library_cache_prefs,
+        "cookResources": session.cook_resources,
         "canUndo": session.can_undo(),
         "canRedo": session.can_redo(),
         "log": session.log.iter().rev().take(20).collect::<Vec<_>>(),

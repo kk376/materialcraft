@@ -1,4 +1,6 @@
 mod font_resource;
+mod material_outputs;
+mod switch;
 
 use crate::{cache_key::graph_tree_hash, graph_instance::instances_reach};
 use craft_texture::{Image, Kind, Limits};
@@ -47,6 +49,44 @@ fn cooks_and_caches() {
 
     assert!(c.nodes[&noise].cached && !c.nodes[&blur].cached && !c.nodes[&out].cached);
     assert_eq!(outputs(&p.graphs[0], &c).len(), 1);
+}
+
+#[test]
+fn a_superseding_edit_reuses_nodes_that_finished_before_cancellation() {
+    use std::sync::atomic::AtomicBool;
+
+    let (mut package, source, blur, output) = sample();
+    let cache = Mutex::new(Cache::default());
+    let stop = AtomicBool::new(false);
+    let observer = CookObserver { focus: None, previous_ms: Default::default(), finished: &|id, _| stop.store(id == source, Ordering::Relaxed) };
+    let options = Options { cancel: Some(&stop), observer: Some(&observer), ..Options::new(&no_res) };
+    let cancelled = cook(&package, 0, &options, &cache);
+    assert!(cancelled.cancelled && cancelled.nodes.contains_key(&source));
+
+    package.graphs[0].node_mut(blur).unwrap().params.insert("intensity".into(), Value::Float(5.0));
+    let options = Options::new(&no_res);
+    let retry = cook(&package, 0, &options, &cache);
+    assert!(retry.nodes[&source].cached && !retry.nodes[&blur].cached);
+    let fresh = cook(&package, 0, &options, &Mutex::new(Cache::new(0)));
+    assert_eq!(retry.image(output, 0).unwrap().data(), fresh.image(output, 0).unwrap().data());
+}
+
+#[test]
+fn matching_fixed_and_relative_images_share_pixels_and_keep_their_own_resize_behavior() {
+    let (mut package, source, _, _) = sample();
+    let cache = Mutex::new(Cache::default());
+    let options = Options::new(&no_res);
+    let relative = cook(&package, 0, &options, &cache);
+    let node = package.graphs[0].node_mut(source).unwrap();
+    node.base.size_mode = materialcraft_core::SizeMode::Absolute;
+    node.base.size = [6; 2];
+
+    let fixed = cook(&package, 0, &options, &cache);
+
+    assert!(fixed.nodes[&source].cached);
+    assert!(std::sync::Arc::ptr_eq(relative.image(source, 0).unwrap().shared_data(), fixed.image(source, 0).unwrap().shared_data()));
+    assert!(relative.nodes[&source].base.scales_with_parent);
+    assert!(!fixed.nodes[&source].base.scales_with_parent);
 }
 
 #[test]
@@ -546,6 +586,52 @@ fn instancing(name: &str, target: &str) -> (Graph, NodeId) {
     let o = g.add_node("output", [100.0, 0.0]);
     g.connect(inst, "output", o, "input").unwrap();
     (g, inst)
+}
+
+#[test]
+fn external_static_images_survive_reseeding_but_refresh_with_their_source() {
+    let (mut parent, instance) = instancing("Parent", "External");
+    parent.node_mut(instance).unwrap().instance = Some(materialcraft_core::GraphInstance {
+        package: "library".into(),
+        graph: "External".into(),
+        label: String::new(),
+        inputs: Vec::new(),
+        outputs: vec![materialcraft_core::GraphPort { identifier: "output".into(), type_code: 1 }],
+        defaults: Default::default(),
+    });
+    let mut library = Package::new("library");
+    let mut child = Graph::new("External");
+    let source = child.add_node("uniform", [0.0; 2]);
+    let output = child.add_node("output", [0.0; 2]);
+    child.connect(source, "output", output, "input").unwrap();
+    library.graphs.push(child);
+    let mut package = Package::new("Parent");
+    package.graphs.push(parent);
+    package.dependencies.insert("library".into(), std::sync::Arc::new(library));
+    let cache = Mutex::new(Cache::default());
+    let mut options = Options::new(&no_res);
+    let initial = cook(&package, 0, &options, &cache);
+
+    assert!(initial.nodes[&instance].error.is_none(), "{:?}", initial.nodes[&instance].error);
+
+    package.graphs[0].seed += 1;
+    let changed = cook(&package, 0, &options, &cache);
+
+    assert!(changed.nodes[&instance].cached);
+    assert_ne!(initial.nodes[&instance].base.seed, changed.nodes[&instance].base.seed);
+    assert_eq!(changed.nodes[&instance].output_base(0).unwrap().seed, changed.nodes[&instance].base.seed);
+    assert_eq!(initial.image(instance, 0), changed.image(instance, 0));
+
+    options.environment.time_seconds += 1.0;
+
+    assert!(cook(&package, 0, &options, &cache).nodes[&instance].cached);
+
+    let library = std::sync::Arc::make_mut(package.dependencies.get_mut("library").unwrap());
+    library.graphs[0].node_mut(source).unwrap().params.insert("color".into(), materialcraft_core::Value::Color([0.21, 0.47, 0.34, 1.0]));
+    let replaced = cook(&package, 0, &options, &cache);
+
+    assert!(!replaced.nodes[&instance].cached);
+    assert_ne!(initial.image(instance, 0), replaced.image(instance, 0));
 }
 
 #[test]
@@ -1762,6 +1848,36 @@ fn input_change_recooks_only_readers() {
 }
 
 #[test]
+fn a_nested_cook_releases_oversized_host_inputs_after_their_last_reader() {
+    let (mut package, source, filter, output) = sample();
+    let graph = &mut package.graphs[0];
+    graph.node_mut(source).unwrap().params.insert("color".into(), Value::Color([0.2, 0.3, 0.4, 1.0]));
+    let second = graph.add_node("levels", [0.0; 2]);
+    graph.connect(source, "output", second, "input").unwrap();
+    let reference = cook(&package, 0, &Options::new(&no_res), &Mutex::new(Cache::new(0)));
+
+    let mut options = Options::new(&no_res);
+    options.depth = 1;
+    options.only = Some(vec![output, second]);
+    let cache = Mutex::new(Cache::new(1));
+    let produced = Mutex::new(None);
+    let finished = |id, result: &NodeResult| {
+        if id == source {
+            *produced.lock().unwrap() = Some(Arc::downgrade(&result.outputs));
+        }
+    };
+    let observer = CookObserver { focus: None, previous_ms: Default::default(), finished: &finished };
+    options.observer = Some(&observer);
+    let cooked = cook(&package, 0, &options, &cache);
+
+    for id in [output, second] {
+        assert_eq!(cooked.image(id, 0).unwrap(), reference.image(id, 0).unwrap());
+    }
+    assert!(!cooked.nodes.contains_key(&filter));
+    assert!(produced.lock().unwrap().as_ref().unwrap().upgrade().is_none());
+}
+
+#[test]
 fn partial_cooks_keep_shared_dependencies_and_first_duplicate_node() {
     let mut graph = Graph::new("Partial cook");
     graph.size = [4, 4];
@@ -2234,6 +2350,35 @@ fn instanced_seed_field() -> (Package, NodeId, NodeId) {
 }
 
 #[test]
+fn processors_and_nested_outputs_reuse_only_invariant_contexts() {
+    use materialcraft_core::{FunctionGraph, ValueType};
+    let (mut pkg, instance, _) = instanced_seed_field();
+    let cache = Mutex::new(Cache::default());
+    let mut options = Options::new(&no_res);
+    let first = cook(&pkg, 0, &options, &cache);
+    pkg.graphs[0].seed += 1;
+    let second = cook(&pkg, 0, &options, &cache);
+
+    assert_ne!(first.image(instance, 0).unwrap(), second.image(instance, 0).unwrap());
+
+    let pixel = pkg.graphs[1].nodes.iter_mut().find(|n| n.def == "pixel_processor").unwrap();
+    pixel.params.insert("function".into(), Value::Function(Box::new(FunctionGraph::input("$time", ValueType::Float))));
+    let before = cook(&pkg, 0, &options, &cache);
+    options.environment.time_seconds = 0.75;
+    let after = cook(&pkg, 0, &options, &cache);
+
+    assert_ne!(before.image(instance, 0).unwrap(), after.image(instance, 0).unwrap());
+
+    let child = cook(&pkg, 1, &options, &cache);
+    pkg.graphs[1].seed += 1;
+    let reseeded = cook(&pkg, 1, &options, &cache);
+    let pixel = pkg.graphs[1].nodes.iter().find(|n| n.def == "pixel_processor").unwrap().id;
+
+    assert!(reseeded.nodes[&pixel].cached);
+    assert_eq!(reseeded.image(pixel, 0).unwrap(), child.image(pixel, 0).unwrap());
+}
+
+#[test]
 fn an_instanced_graph_resolves_its_own_seed_after_the_instance() {
     use materialcraft_core::ParameterInheritance::{Absolute, RelativeToInput, RelativeToParent};
     let (mut pkg, instance, output) = instanced_seed_field();
@@ -2530,4 +2675,227 @@ fn graph_seed_functions_use_the_allocated_size_below_one_texel() {
         assert_eq!([image.width(), image.height()], [1, 16]);
         assert_eq!(image.data(), control.image(instance, 0).unwrap().data());
     }
+}
+
+#[test]
+fn deeply_nested_materials_cook_the_leaf_and_reuse_only_current_pixels() {
+    let mut package = Package::new("Nested");
+    let mut leaf = Graph::new("Leaf");
+    leaf.size = [4, 4];
+    let color = leaf.add_node("uniform", [0.0; 2]);
+    leaf.node_mut(color).unwrap().params.insert("color_mode".into(), Value::Bool(true));
+    leaf.node_mut(color).unwrap().params.insert("color".into(), Value::Color([1.0, 0.0, 0.0, 1.0]));
+    let output = leaf.add_node("output", [0.0; 2]);
+    leaf.connect(color, "output", output, "input").unwrap();
+    package.graphs.push(leaf);
+    for i in 0..80 {
+        let mut parent = Graph::new(&format!("Layer{i}"));
+        parent.size = [4, 4];
+        let instance = parent.add_node("graph_instance", [0.0; 2]);
+        parent.node_mut(instance).unwrap().params.insert("graph".into(), Value::Text(package.graphs.last().unwrap().name.clone()));
+        let out = parent.add_node("output", [0.0; 2]);
+        parent.connect(instance, "output", out, "input").unwrap();
+        package.graphs.push(parent);
+    }
+    let options = Options::new(&no_res);
+    let cache = Mutex::new(Cache::default());
+    let last = package.graphs.len() - 1;
+    let digests = Arc::default();
+    let red = {
+        let calls = crate::graph_calls::GraphCalls::for_graph(&package.graphs[last], &[], Arc::clone(&digests), Default::default());
+        let root = crate::graph_execution::cook_graph(&package, last, &options, &cache, &calls);
+        pollster::block_on(calls.drive(root, &cache))
+    };
+    assert_eq!(digests.lock().unwrap().bodies_hashed, last, "each called graph is fingerprinted once");
+    assert!(red.nodes.values().all(|node| node.error.is_none()));
+    assert_eq!(red.image(output, 0).unwrap().data()[..4], [1.0, 0.0, 0.0, 1.0]);
+    assert!(cook(&package, last, &options, &cache).nodes.values().all(|node| node.cached));
+    package.graphs[0].node_mut(color).unwrap().params.insert("color".into(), Value::Color([0.0, 0.0, 1.0, 1.0]));
+    let blue = cook(&package, last, &options, &cache);
+    assert!(blue.nodes.values().all(|node| node.error.is_none()));
+    assert_eq!(blue.image(output, 0).unwrap().data()[..4], [0.0, 0.0, 1.0, 1.0]);
+}
+
+#[test]
+fn suspended_nested_cook_resumes_with_identical_pixels_and_obeys_cancellation() {
+    use std::{
+        future::Future,
+        sync::atomic::{AtomicBool, Ordering},
+        task::{Context, Poll, Waker},
+    };
+    let (mut package, ..) = sample();
+    let (parent, instance) = instancing("Parent", &package.graphs[0].name);
+    package.graphs.push(parent);
+    let stop = AtomicBool::new(false);
+    let mut options = Options::new(&no_res);
+    options.cancel = Some(&stop);
+    let cache = Mutex::new(Cache::new(0));
+    let expected = cook(&package, 1, &options, &cache);
+
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut replay = std::pin::pin!(cook_with_slices(&package, 1, &options, &cache, Some(0.0)));
+    let mut yields = 0;
+    let resumed = loop {
+        match replay.as_mut().poll(&mut cx) {
+            Poll::Pending => yields += 1,
+            Poll::Ready(result) => break result,
+        }
+    };
+    assert!(yields > package.graphs[1].nodes.len(), "nested nodes also yield");
+    assert_eq!(resumed.image(instance, 0).unwrap().data(), expected.image(instance, 0).unwrap().data());
+
+    let mut stale = std::pin::pin!(cook_with_slices(&package, 1, &options, &cache, Some(0.0)));
+    assert!(stale.as_mut().poll(&mut cx).is_pending());
+    stop.store(true, Ordering::Relaxed);
+    assert!(pollster::block_on(stale).cancelled);
+}
+
+#[test]
+fn clear_during_a_cook_does_not_restore_history_or_lose_later_kernel_costs() {
+    let (package, ..) = sample();
+    let cache = Mutex::new(Cache::default());
+    let mut options = Options::new(&no_res);
+    let finish = |_: NodeId, _: &NodeResult| cache.lock().unwrap().clear();
+    let observer = CookObserver { focus: None, previous_ms: Default::default(), finished: &finish };
+    options.observer = Some(&observer);
+    let old = cook(&package, 0, &options, &cache);
+    assert!(cache.lock().unwrap().is_empty());
+    options.observer = None;
+    let cold = cook(&package, 0, &options, &cache);
+    let measured = cold.node_times();
+    assert!(!measured.is_empty());
+    let observer = CookObserver { focus: None, previous_ms: measured.clone(), finished: &|_, _| {} };
+    options.observer = Some(&observer);
+    let warm = cook(&package, 0, &options, &cache);
+    assert!(warm.nodes.values().all(|n| n.cached && n.ms == 0.0));
+    assert_eq!(warm.node_times(), measured);
+    assert_eq!(old.nodes.keys().collect::<Vec<_>>(), warm.nodes.keys().collect::<Vec<_>>());
+}
+
+#[test]
+fn disabling_history_between_identical_nodes_prevents_same_cook_reuse() {
+    let mut graph = Graph::new("Equal inputs");
+    graph.size = [2; 2];
+    let nodes = [graph.add_node("uniform", [0.0; 2]), graph.add_node("uniform", [0.0; 2])];
+    let mut package = Package::new("Equal inputs");
+    package.graphs.push(graph);
+    for disable in [false, true] {
+        let history = Mutex::new(Cache::default());
+        let finished = |_: NodeId, _: &NodeResult| {
+            if disable {
+                history.lock().unwrap().set_limit(0);
+            }
+        };
+        let observer = CookObserver { focus: None, previous_ms: Default::default(), finished: &finished };
+        let mut options = Options::new(&no_res);
+        options.observer = Some(&observer);
+        let result = cook(&package, 0, &options, &history);
+        assert_eq!(nodes.iter().filter(|id| result.nodes[*id].cached).count(), usize::from(!disable));
+    }
+}
+
+#[test]
+fn a_cycle_is_hashed_once_and_reachable_edits_change_each_members_digest() {
+    let mut package = Package::new("Ring");
+    let count = 32;
+    for i in 0..count {
+        package.graphs.push(instancing(&format!("g{i}"), &format!("g{}", (i + 1) % count)).0);
+    }
+    let hash = |package: &Package| {
+        let mut digests = crate::graph_digests::GraphDigests::default();
+        let hashes: Vec<_> = (0..count).map(|i| digests.get(package, package, i)).collect();
+        assert_eq!(digests.bodies_hashed, count);
+        hashes
+    };
+    let before = hash(&package);
+    package.graphs[0].add_node("uniform", [0.0; 2]);
+    assert!(before.iter().zip(hash(&package)).all(|(a, b)| *a != b));
+}
+
+#[test]
+fn a_single_wide_pixel_processor_yields_before_finishing_its_row() {
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+    let mut graph = Graph::new("Pixels");
+    graph.size = [10, 0];
+    let node = graph.add_node("pixel_processor", [0.0; 2]);
+    let mut f = materialcraft_core::FunctionGraph::default();
+    f.output = Some(f.add("get_float2", &[], Some(Value::Text("$pos".into()))));
+    graph.node_mut(node).unwrap().params.insert("function".into(), Value::Function(Box::new(f)));
+    let mut pkg = Package::new("Pixels");
+    pkg.graphs.push(graph);
+    let options = Options::new(&no_res);
+    let history = Mutex::new(Cache::new(0));
+    let sync = cook(&pkg, 0, &options, &history);
+    let mut future = std::pin::pin!(cook_with_slices(&pkg, 0, &options, &history, Some(0.0)));
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut yields = 0;
+    let result = loop {
+        match future.as_mut().poll(&mut cx) {
+            Poll::Ready(cooked) => break cooked,
+            Poll::Pending => yields += 1,
+        }
+    };
+    assert!(yields > 2, "the only node yields inside its single scanline");
+    assert!(result.nodes[&node].error.is_none(), "{:?}", result.nodes[&node].error);
+    assert_eq!(result.image(node, 0), sync.image(node, 0));
+}
+
+#[test]
+fn a_wide_directional_warp_yields_and_can_be_replaced_mid_node() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Poll, Waker};
+    let mut graph = Graph::new("Warp");
+    graph.size = [12, 0];
+    let warp = graph.add_node("directional_warp", [0.0; 2]);
+    let mut package = Package::new("Warp");
+    package.graphs.push(graph);
+    let cancel = AtomicBool::new(false);
+    let mut options = Options::new(&no_res);
+    options.cancel = Some(&cancel);
+    let history = Mutex::new(Cache::new(0));
+    let sync = cook(&package, 0, &options, &history);
+    let mut cx = Context::from_waker(Waker::noop());
+    for supersede in [true, false] {
+        cancel.store(false, Ordering::Relaxed);
+        let mut future = std::pin::pin!(cook_with_slices(&package, 0, &options, &history, Some(0.0)));
+        let mut yields = 0;
+        let cooked = loop {
+            match std::future::Future::poll(future.as_mut(), &mut cx) {
+                Poll::Pending => {
+                    yields += 1;
+                    if supersede && yields == 4 {
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                }
+                Poll::Ready(cooked) => break cooked,
+            }
+        };
+        assert!(yields >= 4, "a single 4096-pixel row must yield within the warp");
+        if supersede {
+            assert!(cooked.nodes.get(&warp).is_none_or(|n| n.error.is_some()));
+        } else {
+            assert_eq!(cooked.image(warp, 0).unwrap(), sync.image(warp, 0).unwrap());
+        }
+    }
+}
+
+#[test]
+fn packed_and_expanded_input_keys_match_including_the_final_odd_texel() {
+    let cache = Mutex::new(Cache::default());
+    let mut codes: Vec<_> = (0..257 * 67).map(|i| (i * 31) as u16).collect();
+    let make = |data| Image::from_unorm16(257, 67, Kind::Gray, data, &Limits::default()).unwrap().with_integer_sampling(true);
+    let packed = make(codes.clone());
+    let compact = resident_floats(&packed).is_none();
+    let original = crate::cache_key::image_key(&packed, &cache);
+
+    assert_eq!(resident_floats(&packed).is_none(), compact);
+
+    let expanded = Image::from_data(257, 67, Kind::Gray, packed.data().to_vec(), &Limits::default()).unwrap().with_integer_sampling(true);
+
+    assert_eq!(original, crate::cache_key::image_key(&expanded, &cache));
+
+    *codes.last_mut().unwrap() ^= 1;
+
+    assert_ne!(original, crate::cache_key::image_key(&make(codes), &cache));
 }

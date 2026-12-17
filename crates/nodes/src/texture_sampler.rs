@@ -1,5 +1,8 @@
+mod uniform_sample;
+
 use craft_texture::{Image, Kind};
 use materialcraft_core::OutputFormat;
+pub(crate) use uniform_sample::UniformSample;
 
 /// Resample one stored input level at destination pixel centers.
 pub fn resize_input_level(image: &Image, width: u32, height: u32, format: OutputFormat, tiling: [bool; 2]) -> Image {
@@ -7,7 +10,7 @@ pub fn resize_input_level(image: &Image, width: u32, height: u32, format: Output
 }
 
 /// Leave each axis within one doubling or halving for the final two-dimensional filter.
-pub(crate) fn next_filter_size(current: (u32, u32), target: (u32, u32)) -> (u32, u32) {
+pub fn next_filter_size(current: (u32, u32), target: (u32, u32)) -> (u32, u32) {
     let advance = |now: u32, end: u32| {
         if now.saturating_mul(2) < end {
             now.saturating_mul(2)
@@ -23,10 +26,12 @@ pub(crate) fn next_filter_size(current: (u32, u32), target: (u32, u32)) -> (u32,
 
 /// Resize a raster bound directly to an input, converting its channels after the first sampling pass.
 pub fn resize_bound_image(image: Image, size: (u32, u32), kind: Kind, source: OutputFormat, output: OutputFormat, tiling: [bool; 2]) -> Image {
-    resize_stored_levels(image, size, kind, source, output, tiling, |current, target| {
-        let next = |from: u32, to: u32| if from < to { from.saturating_mul(2).min(to) } else { from.div_ceil(2).max(to) };
-        (next(current.0, target.0), next(current.1, target.1))
-    })
+    resize_stored_levels(image, size, kind, source, output, tiling, next_bound_size)
+}
+
+pub(crate) fn next_bound_size(current: (u32, u32), target: (u32, u32)) -> (u32, u32) {
+    let next = |from: u32, to: u32| if from < to { from.saturating_mul(2).min(to) } else { from.div_ceil(2).max(to) };
+    (next(current.0, target.0), next(current.1, target.1))
 }
 
 /// A graph connection uses the same final two-axis filter as an atomic node input.
@@ -69,52 +74,15 @@ fn resize_stored_levels(
 }
 
 /// Value and pattern functions filter stored channel levels using full-precision texel fractions.
-pub(crate) fn sample_uniform(image: &Image, uv: [f32; 2], format: OutputFormat, bilinear: bool, repeat: bool) -> [f32; 4] {
-    if !uv.iter().all(|v| v.is_finite()) {
+pub fn sample_uniform(image: &Image, uv: [f32; 2], format: OutputFormat, bilinear: bool, repeat: bool) -> [f32; 4] {
+    let Some(sample) = UniformSample::new([image.width(), image.height()], uv, bilinear, repeat) else {
         return [0.0, 0.0, 0.0, 1.0];
+    };
+    let mut pixels = [[0.0; 4]; 4];
+    for (&[x, y], pixel) in sample.texels().iter().zip(&mut pixels) {
+        *pixel = image.get(i64::from(x), i64::from(y), false);
     }
-    let offset = if bilinear { 0.5 } else { 0.0 };
-    let axis = |v: f32, size: u32| {
-        let extent = size as f32;
-        let scaled = v * extent;
-        if !repeat {
-            // Clamp the tap indices. Even four reads of one corner retain their original filter weights.
-            let texel = if scaled.is_finite() { scaled - offset } else { scaled.signum() * extent };
-            let first = texel.floor();
-            return (first.clamp(-1.0, extent) as i64, texel - first);
-        }
-        // At extreme magnitudes the UV is a whole number of repeats. Keep neighboring indices bounded.
-        let texel = if scaled.is_finite() { scaled - offset } else { -offset };
-        let first = texel.floor();
-        // A nearest read exactly on a negative texel boundary belongs to the preceding texel.
-        let previous = !bilinear && texel < 0.0 && texel == first;
-        ((first % extent) as i64 - i64::from(previous), texel - first)
-    };
-    let (x, dx) = axis(uv[0], image.width());
-    let (y, dy) = axis(uv[1], image.height());
-    let levels = match format {
-        OutputFormat::U8 => Some(255.0_f32),
-        OutputFormat::U16 => Some(65535.0_f32),
-        _ => None,
-    };
-    let fetch = |x, y| {
-        let pixel = image.get(x, y, repeat);
-        levels.map_or(pixel, |maximum| pixel.map(|v| (v * maximum).round()))
-    };
-    let a = fetch(x, y);
-    let filtered = if bilinear {
-        let b = fetch(x + 1, y);
-        let c = fetch(x, y + 1);
-        let d = fetch(x + 1, y + 1);
-        std::array::from_fn(|i| {
-            let top = a[i] * (1.0 - dx) + b[i] * dx;
-            let bottom = c[i] * (1.0 - dx) + d[i] * dx;
-            top * (1.0 - dy) + bottom * dy
-        })
-    } else {
-        a
-    };
-    levels.map_or(filtered, |maximum| filtered.map(|v| v * maximum.recip()))
+    sample.filter(pixels, format)
 }
 
 /// Bilinear texture filtering. Untiled axes clamp unless the caller supplies a border color.
@@ -175,16 +143,25 @@ fn filter_taps(
         return read(*x, *y);
     }
     let pixels = taps.map(|(x, y, weight)| (read(x, y), weight));
+    if image.is_gray() && matte.is_none() {
+        let gray = filter_float(&pixels, 0, format);
+        return prepare([gray, gray, gray, 1.0]);
+    }
     prepare(std::array::from_fn(|channel| filter_float(&pixels, channel, format)))
 }
 
 fn taps(image: &Image, [u, v]: [f32; 2], tiling: [bool; 2]) -> [(i64, i64, u32); 4] {
     let (x, dx) = axis(u, image.width(), tiling[0]);
     let (y, dy) = axis(v, image.height(), tiling[1]);
+    let [a, b, c, d] = weights(dx, dy);
+    [(x, y, a), (x + 1, y, b), (x, y + 1, c), (x + 1, y + 1, d)]
+}
+
+fn weights(dx: u32, dy: u32) -> [u32; 4] {
     // Round the diagonal coefficient first. The four tap weights must still sum to 256.
     let diagonal = (dx * dy + 128) / 256;
     let bottom = dy - diagonal;
-    [(x, y, 256 - dx - bottom), (x + 1, y, dx - diagonal), (x, y + 1, bottom), (x + 1, y + 1, diagonal)]
+    [256 - dx - bottom, dx - diagonal, bottom, diagonal]
 }
 
 fn texel(image: &Image, x: i64, y: i64, tiling: [bool; 2], matte: Option<[f32; 4]>) -> [f32; 4] {
@@ -193,10 +170,100 @@ fn texel(image: &Image, x: i64, y: i64, tiling: [bool; 2], matte: Option<[f32; 4
     {
         return matte;
     }
-    image.get_axes(x, y, tiling)
+    if (0..i64::from(image.width())).contains(&x) && (0..i64::from(image.height())).contains(&y) {
+        image.get(x, y, false)
+    } else {
+        image.get_axes(x, y, tiling)
+    }
+}
+
+/// An integer grayscale texture sampled many times by a warp. Store each source
+/// level once, then reuse it for all four taps of each destination pixel.
+pub(super) struct NormalizedGray {
+    width: u32,
+    height: u32,
+    levels: Vec<u16>,
+}
+
+impl NormalizedGray {
+    fn packable(image: &Image, destination: [u32; 2]) -> Option<&[f32]> {
+        const MAX_PACKED_BYTES: u64 = 32 << 20;
+        let pixels = u64::from(image.width()) * u64::from(image.height());
+        if pixels > u64::from(destination[0]) * u64::from(destination[1]) || pixels * 2 > MAX_PACKED_BYTES {
+            return None;
+        }
+        let values = image.gray_data()?;
+        let (width, height) = (image.width(), image.height());
+        if !image.integer_sampling() || !width.is_power_of_two() || !height.is_power_of_two() {
+            return None;
+        }
+        Some(values)
+    }
+
+    pub(super) fn new(image: &Image, destination: [u32; 2]) -> Option<Self> {
+        let values = Self::packable(image, destination)?;
+        if values.iter().any(|v| v.is_nan()) {
+            return None;
+        }
+        let levels = values.iter().map(|v| (v.clamp(0.0, 1.0) * 65535.0).round() as u16).collect();
+        Some(Self { width: image.width(), height: image.height(), levels })
+    }
+
+    pub(super) async fn new_sliced<F: std::future::Future<Output = bool>>(
+        image: &Image,
+        destination: [u32; 2],
+        proceed: &mut impl FnMut() -> F,
+    ) -> Result<Option<Self>, String> {
+        let Some(values) = Self::packable(image, destination) else { return Ok(None) };
+        let mut levels = Vec::new();
+        levels.try_reserve_exact(values.len()).map_err(|e| e.to_string())?;
+        for block in values.chunks(4096) {
+            if !proceed().await {
+                return Err("cook cancelled".into());
+            }
+            if block.iter().any(|v| v.is_nan()) {
+                return Ok(None);
+            }
+            levels.extend(block.iter().map(|v| (v.clamp(0.0, 1.0) * 65535.0).round() as u16));
+        }
+        Ok(Some(Self { width: image.width(), height: image.height(), levels }))
+    }
+
+    pub(super) fn sample(&self, uv: [f32; 2], tiling: [bool; 2]) -> f32 {
+        if !uv.iter().all(|v| v.is_finite()) {
+            return 0.0;
+        }
+        let indices = |uv, extent, repeat| {
+            let (first, fraction) = axis(uv, extent, repeat);
+            let address = |i: i64| {
+                if repeat { i as usize & (extent as usize - 1) } else { i.clamp(0, i64::from(extent) - 1) as usize }
+            };
+            (address(first), address(first + 1), fraction)
+        };
+        let (left, right, dx) = indices(uv[0], self.width, tiling[0]);
+        let (top, bottom, dy) = indices(uv[1], self.height, tiling[1]);
+        let [a, b, c, d] = weights(dx, dy);
+        let [top, bottom] = [top, bottom].map(|row| row * self.width as usize);
+        let sum = u32::from(self.levels[top + left]) * a
+            + u32::from(self.levels[top + right]) * b
+            + u32::from(self.levels[bottom + left]) * c
+            + u32::from(self.levels[bottom + right]) * d;
+        ((sum + 128) / 256) as f32 / 65535.0
+    }
 }
 
 fn sample_normalized(image: &Image, taps: [(i64, i64, u32); 4], tiling: [bool; 2], matte: Option<[f32; 4]>) -> [f32; 4] {
+    if image.is_gray() && matte.is_none() {
+        let mut sum = 0.0;
+        for (x, y, weight) in taps {
+            if weight != 0 {
+                let value = texel(image, x, y, tiling, None)[0];
+                sum += (value.clamp(0.0, 1.0) * 65535.0).round() * weight as f32;
+            }
+        }
+        let gray = (sum / 256.0).round() / 65535.0;
+        return [gray, gray, gray, 1.0];
+    }
     let mut sum = [0.0; 4];
     for (x, y, weight) in taps {
         if weight != 0 {
@@ -246,7 +313,7 @@ fn filter_float(taps: &[([f32; 4], u32); 4], channel: usize, format: OutputForma
     if sum < 0 { -value } else { value }
 }
 
-fn axis(uv: f32, size: u32, tile: bool) -> (i64, u32) {
+pub(crate) fn axis(uv: f32, size: u32, tile: bool) -> (i64, u32) {
     // Keep the signed fraction until the integer texel is addressed. Adding a repeat in f32 can
     // round a negative coordinate across an eight-bit weight boundary. Reduce before scaling to
     // keep even extreme coordinates bounded, and retain the half-texel offset exactly.
@@ -262,6 +329,24 @@ mod tests {
     use craft_texture::{Image, Kind};
     use materialcraft_core::{FunctionGraph, Value};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn packed_warp_samples_match_the_four_tap_filter_at_boundaries_and_repeats() {
+        use materialcraft_core::OutputFormat;
+
+        let source = Image::gray(8, 4, |x, y| (13 * x + y * 109) as f32 / 405.0).with_integer_sampling(true);
+        let sampler = super::NormalizedGray::new(&source, [source.width(), source.height()]).unwrap();
+        for tile in [[true, true], [false, true], [true, false], [false, false]] {
+            for u in [-1.3, -0.0625, 0.0, 0.0625, 0.300_05, 1.0, 1.13, f32::NAN] {
+                for v in [-2.1, -0.13, 0.125, 0.51, 1.0, 1.25] {
+                    let expected = super::sample(&source, [u, v], tile, OutputFormat::U16, None)[0];
+                    assert_eq!(sampler.sample([u, v], tile).to_bits(), expected.to_bits());
+                }
+            }
+        }
+        let nan = Image::gray(2, 1, |_, _| f32::NAN).with_integer_sampling(true);
+        assert!(super::NormalizedGray::new(&nan, [nan.width(), nan.height()]).is_none());
+    }
 
     #[test]
     fn pixel_texture_reads_address_each_nonfinite_coordinate_independently() {

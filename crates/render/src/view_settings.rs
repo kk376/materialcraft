@@ -20,6 +20,7 @@ impl Settings {
             normal_y_flip: view.normal_y_flip,
             supersample: 1,
             ao_rays: view.ambient_occlusion.min(View3d::MAX_AMBIENT_OCCLUSION),
+            ao_opacity: view.ambient_occlusion_opacity,
             key_light: 0.0,
             transparency: view.transparency,
             alpha_view: view.alpha_view,
@@ -31,13 +32,23 @@ impl Settings {
             env_light: view.env_enabled,
             ambient: if view.ambient.enabled { view.ambient.color } else { [0.0; 3] },
             lights: [Light::of(&view.lights[0]), Light::of(&view.lights[1])],
+            diagnostic: view.diagnostic_mode,
+            // The caller sets a path tracer pass: it knows how many rays the frame has
+            path: None,
+            // The mesh's parts are known where the frame's scene is: the caller fills these in
+            materials: crate::MeshMaterials::default(),
             shadows: view.shadows,
+            shadow_samples: view.shadow_samples.clamp(1, View3d::MAX_SHADOW_SAMPLES),
+            shadow_opacity: view.shadow_opacity.clamp(0.0, 1.0),
             backface_culling: view.backface_culling,
             wireframe: view.wireframe,
             channels: view.view_channels,
             color_space: view.color_space,
             look: Look::of(view),
             relief: Relief { depth: view.height_scale, level: view.height_level },
+            ground: view
+                .ground_plane
+                .then_some(crate::preview::Ground { height: view.ground_height / UNITS_PER_MESH_UNIT, shadow_intensity: view.ground_shadow_intensity }),
         }
     }
 }
@@ -57,11 +68,12 @@ pub fn uv_repeats(view: &View3d) -> [f32; 2] {
 /// `scene` raised by the view's height output and subdivided to at most `triangles`, or `None`
 /// while nothing moves
 pub fn raised(scene: &Scene, maps: &Maps, view: &View3d, triangles: usize) -> Option<Scene> {
-    let relief = relief_of(view)?;
+    raised_height(scene, maps.height.as_ref()?, maps.normal.is_some(), view, triangles)
+}
 
-    // A normal map that is switched off leaves the relief to shade itself
-    let shading = Maps { normal: maps.normal.clone().filter(|_| view.uses("geometryNormal")), ..maps.clone() };
-    scene.with_relief(&shading, relief, uv_repeats(view), triangles)
+/// The height plane is the only texture the host geometry builder needs.
+pub fn raised_height(scene: &Scene, height: &craft_texture::Image, has_normal: bool, view: &View3d, triangles: usize) -> Option<Scene> {
+    scene.with_height(height, has_normal && view.uses("geometryNormal"), relief_of(view)?, uv_repeats(view), triangles)
 }
 
 /// The triangle budget of the view's displaced mesh
@@ -80,7 +92,7 @@ mod tests {
     fn the_camera_settings_follow_the_view() {
         let settings = Settings::for_view(&View3d::default());
         assert!((settings.fov - 37.85).abs() < 0.01, "35 mm on a 24 mm high frame: {}", settings.fov);
-        assert_eq!((settings.ortho, settings.clip, settings.background), (false, None, Background::Studio));
+        assert_eq!((settings.ortho, settings.clip, settings.background), (false, None, Background::Color));
 
         let view = View3d {
             focal_length: 12.0,

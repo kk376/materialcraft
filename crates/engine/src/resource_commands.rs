@@ -50,6 +50,10 @@ fn add_node(session: &mut Session, parameters: &Value) -> Result<Value> {
         return Err(bad(command, "The source resource is missing"));
     }
 
+    if resource.is_mesh() {
+        return Err(bad(command, "A 3D resource cannot be added to a graph; show it in the 3D view instead"));
+    }
+
     let definition = if resource.file.to_ascii_lowercase().ends_with(".svg") { "svg" } else { "bitmap" };
     let copy = document != session.document_id;
     if copy {

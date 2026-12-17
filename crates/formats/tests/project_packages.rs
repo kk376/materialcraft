@@ -151,6 +151,22 @@ fn rejects_symlinks() {
 }
 
 #[test]
+fn catalog_keeps_root_package_references_for_single_document_archives() {
+    let xml = br#"<package><dependencies><dependency><filename v="package.sbs"/><uid v="2"/></dependency></dependencies>
+    <content><graph><identifier v="Source"/></graph><graph><identifier v="Consumer"/><compNodes>
+    <compNode><uid v="1"/><compImplementation><compInstance><path v="pkg:///Source?dependency=2"/></compInstance></compImplementation></compNode>
+    </compNodes></graph></content></package>"#;
+    let archive = project::unpack(&zip(&[("package.sbs", xml)])).unwrap();
+    let document = materialcraft_formats::sbs::SbsDocument::parse(archive.xml().unwrap()).unwrap();
+
+    let read = project::read_files(&archive, "sbs://example.sbs", Some(&document), &|_| None).unwrap();
+
+    let instance = read.pkg.graph_by_name("Consumer").unwrap().1.instances().next().unwrap();
+    let source = read.pkg.dependencies.get(&instance.package).expect("the catalog must retain the referenced root");
+    assert!(source.graph_by_name(&instance.graph).is_some());
+}
+
+#[test]
 fn resource_counts_do_not_truncate_saved_packages() {
     let mut original = Package::new("Resources");
     let bytes = ResourceBytes::new(SVG.to_vec());

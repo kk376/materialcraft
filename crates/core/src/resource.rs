@@ -24,6 +24,12 @@ impl Resource {
         Resource { name: name.into(), folder: default_folder(), file: file.into(), source: String::new(), bytes }
     }
 
+    /// Whether the resource holds a 3D mesh (OBJ, glTF, GLB) rather than an image
+    pub fn is_mesh(&self) -> bool {
+        let file = self.file.to_ascii_lowercase();
+        [".obj", ".gltf", ".glb"].iter().any(|extension| file.ends_with(extension))
+    }
+
     pub fn sbs_path(&self) -> String {
         if self.folder.is_empty() { self.name.clone() } else { format!("{}/{}", self.folder, self.name) }
     }

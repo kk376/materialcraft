@@ -2,7 +2,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use super::{AmbientLight, Background, ColorSpace, HeightTechnique, MaterialParameter, MaterialValue, MeshInfo, PointLight, Projection, Shader, ViewChannels};
+use super::{
+    AmbientLight, Background, ColorSpace, DiagnosticMode, HeightTechnique, MaterialParameter, MaterialValue, MeshInfo, PointLight, Projection, SceneMaterial,
+    Shader, ViewChannels,
+};
 
 /// Scene units per mesh unit: the built-in meshes are 2 across and count as 100 units, one meter
 pub const UNITS_PER_MESH_UNIT: f32 = 50.0;
@@ -39,7 +42,7 @@ pub struct View3d {
     /// Camera lens, in millimeters on a 36 x 24 mm frame
     pub focal_length: f32,
     pub projection: Projection,
-    /// What shows behind the mesh: the studio backdrop of a new view, one color or the environment
+    /// What shows behind the mesh: the studio backdrop, one color (a new view: near black) or the environment
     pub background: Background,
     /// Linear RGB of the uniform background
     pub background_color: [f32; 3],
@@ -70,6 +73,10 @@ pub struct View3d {
     pub show_resolution: bool,
     pub scene_stats: bool,
     pub fps: bool,
+    /// Show how long the shown frame took to render
+    pub render_time: bool,
+    /// Show how many rays each pixel of the shown frame averages
+    pub show_samples: bool,
 
     pub shader: Shader,
     pub technique: HeightTechnique,
@@ -81,15 +88,45 @@ pub struct View3d {
     pub material: BTreeMap<String, MaterialValue>,
     /// Ids of material parameters switched off: the shader reads them as absent
     pub disabled: BTreeSet<String>,
+    /// Materials added besides the default one (whose shader and values are the fields above), each on its mesh parts
+    pub materials: Vec<SceneMaterial>,
     /// How finely the displaced mesh is subdivided, 1 (coarse) to 8
     pub tessellation: f32,
 
-    /// Rays per pixel along each side of a resting frame
+    /// Rays per pixel of a resting frame (a view saved when this counted rays along each side of
+    /// a pixel reads its old number as a smaller count)
     pub samples: u32,
     /// Ambient occlusion rays per sample (0 = off)
     pub ambient_occlusion: u32,
+    /// How strongly ambient occlusion darkens the surface, 0 (not at all) to 1
+    pub ambient_occlusion_opacity: f32,
+    /// What the renderer shows in place of the lit material (`None` = the material)
+    pub diagnostic_mode: DiagnosticMode,
     /// The point lights cast shadows
     pub shadows: bool,
+    /// Shadow rays toward each point light per shaded point: more give softer, smoother shadow edges
+    pub shadow_samples: u32,
+    /// How much light a shadow takes away, 0 (none) to 1 (all)
+    pub shadow_opacity: f32,
+    /// The material's scattering outputs drive its subsurface scattering
+    pub sss: bool,
+    /// A floor under the mesh that catches its shadow
+    pub ground_plane: bool,
+    /// How far above the mesh's lowest point the floor lies, in scene units
+    pub ground_height: f32,
+    /// How dark the mesh's shadow on the floor is, 0 to 1
+    pub ground_shadow_intensity: f32,
+    /// Render with the GPU path tracer: a resting frame keeps adding rays, with one diffuse bounce, until it has
+    /// `path_samples` per pixel; a moving camera shows the ray tracer
+    pub path_tracer: bool,
+    /// Rays per pixel the path tracer gathers before it stops
+    pub path_samples: u32,
+    /// The path tracer's ground plane mirrors the scene
+    pub ground_reflections: bool,
+    /// How much of the mirrored scene shows on the ground plane, 0 to 1
+    pub reflections_opacity: f32,
+    /// How blurred the ground plane's reflections are, 0 (sharp) to 1
+    pub reflections_roughness: f32,
     /// Raise the mesh by the height output
     pub displacement: bool,
 
@@ -110,7 +147,17 @@ impl View3d {
     pub const CLIP: std::ops::RangeInclusive<f32> = 0.001..=1_000_000.0;
     pub const MIN_RENDER_SIDE: u32 = 16;
     pub const TESSELLATION: std::ops::RangeInclusive<f32> = 1.0..=8.0;
-    pub const MAX_SAMPLES: u32 = 4;
+    pub const MAX_SAMPLES: u32 = 16;
+    /// Most shadow rays toward one light per shaded point
+    pub const MAX_SHADOW_SAMPLES: u32 = 16;
+    /// Most rays per pixel the path tracer can be asked to gather
+    pub const MAX_PATH_SAMPLES: u32 = 4096;
+    /// Most materials added besides the default one
+    pub const MAX_MATERIALS: usize = 7;
+    /// Each added material has one bit per assignable mesh group in the renderer.
+    pub const MAX_MATERIAL_GROUPS: usize = u64::BITS as usize;
+    /// Scene units the ground plane may move from the mesh's lowest point
+    pub const GROUND_HEIGHT: std::ops::RangeInclusive<f32> = -1000.0..=1000.0;
     pub const MAX_AMBIENT_OCCLUSION: u32 = 32;
     pub const MAX_RENDER_SIDE: u32 = 4096;
     pub const RENDER_SCALES: [u32; 4] = [25, 50, 100, 200];
@@ -198,19 +245,55 @@ impl View3d {
         self.tessellation = held(self.tessellation, fresh.tessellation, View3d::TESSELLATION);
         self.samples = self.samples.clamp(1, View3d::MAX_SAMPLES);
         self.ambient_occlusion = self.ambient_occlusion.min(View3d::MAX_AMBIENT_OCCLUSION);
+        self.shadow_samples = self.shadow_samples.clamp(1, View3d::MAX_SHADOW_SAMPLES);
+        self.shadow_opacity = held(self.shadow_opacity, fresh.shadow_opacity, 0.0..=1.0);
+        self.ground_height = held(self.ground_height, 0.0, View3d::GROUND_HEIGHT);
+        self.ground_shadow_intensity = held(self.ground_shadow_intensity, fresh.ground_shadow_intensity, 0.0..=1.0);
+        self.path_samples = self.path_samples.clamp(1, View3d::MAX_PATH_SAMPLES);
+        self.reflections_opacity = held(self.reflections_opacity, fresh.reflections_opacity, 0.0..=1.0);
+        self.reflections_roughness = held(self.reflections_roughness, fresh.reflections_roughness, 0.0..=1.0);
+        self.ambient_occlusion_opacity = held(self.ambient_occlusion_opacity, fresh.ambient_occlusion_opacity, 0.0..=1.0);
 
         // A stored value stays only if its parameter exists, takes it and it is not the default
-        let material = std::mem::take(&mut self.material);
-        self.material = material
-            .into_iter()
-            .filter_map(|(id, value)| {
-                let parameter = MaterialParameter::of(&id)?;
-                let value = parameter.kind.accepted(value)?;
-                (value != parameter.kind.default()).then_some((id, value))
-            })
-            .collect();
+        let held_values = |material: BTreeMap<String, MaterialValue>| {
+            material
+                .into_iter()
+                .filter_map(|(id, value)| {
+                    let parameter = MaterialParameter::of(&id)?;
+                    let value = parameter.kind.accepted(value)?;
+                    (value != parameter.kind.default()).then_some((id, value))
+                })
+                .collect()
+        };
+        self.material = held_values(std::mem::take(&mut self.material));
         self.disabled.retain(|id| MaterialParameter::of(id).is_some());
+        self.materials.truncate(View3d::MAX_MATERIALS);
+        for added in &mut self.materials {
+            added.material = held_values(std::mem::take(&mut added.material));
+            added.disabled.retain(|id| MaterialParameter::of(id).is_some());
+        }
         self
+    }
+
+    /// Exchange the default material's shader and values with those of material `index` (1 is the first added one; 0
+    /// changes nothing): the fields that describe the default material then describe that one. A second call undoes
+    /// it. False when there is no such material
+    pub fn swap_material(&mut self, index: usize) -> bool {
+        if index == 0 {
+            return true;
+        }
+
+        let Some(added) = self.materials.get_mut(index - 1) else { return false };
+        std::mem::swap(&mut self.shader, &mut added.shader);
+        std::mem::swap(&mut self.material, &mut added.material);
+        std::mem::swap(&mut self.disabled, &mut added.disabled);
+        true
+    }
+
+    /// This view as material `index` sees it (see [`View3d::swap_material`]), or `None` when there is no such material
+    pub fn as_material(&self, index: usize) -> Option<View3d> {
+        let mut view = self.clone();
+        view.swap_material(index).then_some(view)
     }
 
     /// Camera position and lens of a new view; the scene and everything else stay
@@ -293,7 +376,7 @@ impl Default for View3d {
             alpha_view: false,
             focal_length: 35.0,
             projection: Projection::Perspective,
-            background: Background::Studio,
+            background: Background::Color,
             // sRGB 4, as dark as a view can be without reading as off
             background_color: [0.0012; 3],
             override_resolution: false,
@@ -307,13 +390,15 @@ impl Default for View3d {
             ambient: AmbientLight::default(),
             lights: [PointLight::first(), PointLight::second()],
             wireframe: false,
-            backface_culling: true,
+            backface_culling: false,
             bounding_box: false,
             light_helpers: false,
             vertex_tangent_space: false,
             show_resolution: false,
             scene_stats: false,
             fps: false,
+            render_time: true,
+            show_samples: true,
             shader: Shader::OpenPbr,
             technique: HeightTechnique::Tessellation,
             mesh_info: MeshInfo::Normal,
@@ -321,13 +406,27 @@ impl Default for View3d {
             physical_size: false,
             material: BTreeMap::new(),
             disabled: BTreeSet::new(),
+            materials: Vec::new(),
             tessellation: 4.0,
-            samples: 2,
+            samples: 8,
             ambient_occlusion: 0,
-            shadows: false,
+            ambient_occlusion_opacity: 0.8,
+            diagnostic_mode: DiagnosticMode::None,
+            shadows: true,
+            shadow_samples: 4,
+            shadow_opacity: 0.75,
+            sss: true,
+            ground_plane: false,
+            ground_height: 0.0,
+            ground_shadow_intensity: 1.0,
+            path_tracer: false,
+            path_samples: 256,
+            ground_reflections: false,
+            reflections_opacity: 1.0,
+            reflections_roughness: 0.0,
             displacement: true,
             view_channels: ViewChannels::Rgb,
-            color_space: ColorSpace::Aces,
+            color_space: ColorSpace::Srgb,
         }
     }
 }
@@ -413,7 +512,7 @@ mod tests {
 
         let view = view.sanitized();
         assert_eq!((view.distance, view.focal_length, view.tiling), (20.0, 35.0, 0.1));
-        assert_eq!((view.near_clip, view.far_clip, view.render_scale, view.samples), (50.0, 50.0, 100, 4));
+        assert_eq!((view.near_clip, view.far_clip, view.render_scale, view.samples), (50.0, 50.0, 100, View3d::MAX_SAMPLES));
         assert_eq!(view.lights[0].intensity, 1.0);
         assert_eq!(view.material.into_iter().collect::<Vec<_>>(), [("coatWeight".to_string(), MaterialValue::Number(1.0))]);
         assert!(view.disabled.is_empty());

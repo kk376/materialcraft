@@ -12,11 +12,25 @@ pub enum MaterialChannel {
     AmbientOcclusion,
     Emissive,
     Opacity,
+    /// How much light scatters under the surface
+    Scattering,
+    /// The color of the light that scatters under the surface
+    ScatteringColor,
 }
 
 impl MaterialChannel {
-    pub const ALL: [Self; 8] =
-        [Self::BaseColor, Self::Normal, Self::Roughness, Self::Metallic, Self::Height, Self::AmbientOcclusion, Self::Emissive, Self::Opacity];
+    pub const ALL: [Self; 10] = [
+        Self::BaseColor,
+        Self::Normal,
+        Self::Roughness,
+        Self::Metallic,
+        Self::Height,
+        Self::AmbientOcclusion,
+        Self::Emissive,
+        Self::Opacity,
+        Self::Scattering,
+        Self::ScatteringColor,
+    ];
 
     pub fn id(self) -> &'static str {
         match self {
@@ -28,6 +42,8 @@ impl MaterialChannel {
             Self::AmbientOcclusion => "ambientOcclusion",
             Self::Emissive => "emissive",
             Self::Opacity => "opacity",
+            Self::Scattering => "scattering",
+            Self::ScatteringColor => "scatteringColor",
         }
     }
 
@@ -41,6 +57,8 @@ impl MaterialChannel {
             Self::AmbientOcclusion => "Ambient occlusion",
             Self::Emissive => "Emissive",
             Self::Opacity => "Opacity",
+            Self::Scattering => "Scattering",
+            Self::ScatteringColor => "Scattering color",
         }
     }
 

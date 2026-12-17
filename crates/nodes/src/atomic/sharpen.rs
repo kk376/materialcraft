@@ -17,12 +17,8 @@ fn sharpen(context: &CookContext) -> CookResult {
     let (input, format) = sampled_input(context, 0);
     let (width, height) = craft_texture::clamp_size(context.w, context.h);
     let same_size = (width, height) == (input.width(), input.height());
-    let intensity = context.f("intensity");
+    let [horizontal, vertical, center_weight] = weights(context);
     let tile = context.tiling_axes();
-    let short_side = context.w.min(context.h) as f32;
-    let horizontal = intensity * short_side / context.w.max(1) as f32;
-    let vertical = intensity * short_side / context.h.max(1) as f32;
-    let center_weight = 1.0 + 2.0 * (horizontal + vertical);
 
     Ok(vec![Image::generate(context.w, context.h, input.kind(), |x, y| {
         let offsets = [(0, 0), (-1, 0), (1, 0), (0, -1), (0, 1)];
@@ -52,4 +48,12 @@ fn sharpen(context: &CookContext) -> CookResult {
             (center + across * f64::from(horizontal) + down * f64::from(vertical)) as f32
         })
     })])
+}
+
+pub(super) fn weights(context: &CookContext<'_>) -> [f32; 3] {
+    let intensity = context.f("intensity");
+    let short_side = context.w.min(context.h) as f32;
+    let horizontal = intensity * short_side / context.w.max(1) as f32;
+    let vertical = intensity * short_side / context.h.max(1) as f32;
+    [horizontal, vertical, 1.0 + 2.0 * (horizontal + vertical)]
 }

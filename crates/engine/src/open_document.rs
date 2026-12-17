@@ -62,6 +62,13 @@ impl OpenDocument {
         Ok(result)
     }
 
+    /// Rolls back the gesture still open on this document; false when none is.
+    pub(crate) fn cancel_edit(&mut self) -> bool {
+        let Some(snapshot) = self.history.cancel() else { return false };
+        self.restore(snapshot);
+        true
+    }
+
     pub(crate) fn undo(&mut self, limit: usize) -> Option<String> {
         if !self.history.can_undo() {
             return None;
@@ -135,8 +142,10 @@ impl OpenDocument {
         // A worker from the previous document must never publish into this one
         session.cook_epoch = session.cook_epoch.wrapping_add(1);
         session.clear_preview_results();
-        session.cooked = Default::default();
         session.clear_decoded();
         session.dirty = true;
+        // The library entries resolve against the active package's dependencies
+        session.library_installed();
+        session.document_switched();
     }
 }

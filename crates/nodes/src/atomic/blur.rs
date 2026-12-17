@@ -14,19 +14,19 @@ pub(super) fn definition() -> NodeDefinition {
 }
 
 fn blur(context: &CookContext) -> CookResult {
+    blur_with(context, &mut |_, _, _| Ok(None))
+}
+
+pub fn blur_with(context: &CookContext, dispatch: &mut super::BlurDispatch<'_>) -> CookResult {
     let intensity = context.f("intensity");
     let (input, source_format) = input_resize::blur_input(context, intensity);
-    const BASE_RESOLUTION: f32 = 256.0;
-    let radius = intensity.max(0.0) * context.w.min(context.h) as f32 / BASE_RESOLUTION;
-    let pixel_size = match context.vars.get("$pixelsize") {
-        Some(Value::Float2(size)) => *size,
-        _ => [1.0; 2],
-    };
-    let [reach_x, reach_y] = pixel_size.map(|scale| {
-        let reach = radius * scale - 0.5;
-        if reach.is_finite() { reach.max(0.0) } else { 0.0 }
-    });
-    let tile = context.tiling_axes();
+    let passes = resolved_passes(context);
+    let [reach_x, reach_y] = passes.map(|axis| axis.reach);
+    let tile = passes.map(|axis| axis.tile);
+    if let Some(image) = dispatch(&input, &passes, context.format)? {
+        return Ok(vec![image]);
+    }
+
     let filter = |image: Image, reach, horizontal, source| {
         if reach <= 0.0 {
             image
@@ -43,4 +43,20 @@ fn blur(context: &CookContext) -> CookResult {
     }
     let stored = crate::output_precision::apply(horizontal, context.format);
     Ok(vec![filter(stored, reach_y, false, context.format)])
+}
+
+pub(super) fn resolved_passes(context: &CookContext<'_>) -> [super::BlurAxis; 2] {
+    const BASE_RESOLUTION: f32 = 256.0;
+    let intensity = context.f("intensity");
+    let radius = intensity.max(0.0) * context.w.min(context.h) as f32 / BASE_RESOLUTION;
+    let pixel_size = match context.vars.get("$pixelsize") {
+        Some(Value::Float2(size)) => *size,
+        _ => [1.0; 2],
+    };
+    let [reach_x, reach_y] = pixel_size.map(|scale| {
+        let reach = radius * scale - 0.5;
+        if reach.is_finite() { reach.max(0.0) } else { 0.0 }
+    });
+    let tile = context.tiling_axes();
+    [super::BlurAxis { reach: reach_x, horizontal: true, tile: tile[0] }, super::BlurAxis { reach: reach_y, horizontal: false, tile: tile[1] }]
 }

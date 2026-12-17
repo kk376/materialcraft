@@ -1,4 +1,4 @@
-//! View commands: the 2D and 3D views, the preview size, the library listing and inspection.
+//! Commands for the 2D and 3D views, library listing and inspection.
 
 use serde_json::{Value as J, json};
 
@@ -47,20 +47,30 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
             "3D view settings",
             [],
             None,
-            "{scene? (cube|cylinder|hollow_box|inner_box|plane|plane_hi_res|sphere|cloth|material_ball|rounded_cube|rounded_cylinder|sphere_2_tiles|torus|custom), tiling?, uvScale? ([u, v]), physicalSize? (size the material by the graph's physical size), yaw?, pitch?, distance?, target? ([x, y, z] orbit point in mesh radii from its center, within the pan limit preference), focalLength? (mm, 0.01..100), projection? (perspective|orthographic), background? (studio|color|environment; studio is a gray backdrop that darkens toward the corners), backgroundColor? ([r, g, b] linear), overrideResolution?, viewportResolution?, renderResolution? ([width, height]), renderScale? (25|50|100|200 percent), autoClip?, nearClip?, farClip? (scene units; a mesh is 100 across), environment? (studio|sunset|overcast|night), envEnabled?, envRotation?, exposure? (-10..10 stops), ambient? ({enabled?, color?}), light1?, light2? ({enabled?, color?, intensity?, yaw?, pitch?, distance?}), wireframe?, axis?, backfaceCulling?, boundingBox?, grid?, lightHelpers?, vertexTangentSpace?, resolution?, sceneStats?, fps?, shader? (openPbr|blinn|lambert|meshInfo|metallicRoughness|metallicRoughnessCoated|metallicRoughnessSss|specularGlossiness|unlit), technique? (tessellation|parallax), meshInfo? (normal|tangent|binormal|uv|uvTile|vertexColor|position), material? ({parameter: number|[r, g, b]|bool, or null for its default}), channels? ({parameter: bool} switches a parameter and its image on or off), heightScale? (displacement depth in mesh radii, 0..0.5), heightLevel? (height that stays on the surface, 0..1; 0 = rises out), tessellation? (1..8), normalYFlip? (DirectX normal maps; default false/OpenGL), samples? (1..4), ambientOcclusion? (rays, 0..32), shadows?, displacement?, viewChannels? (rgb|r|g|b), colorSpace? (aces|srgb), transparency? (see through where alpha < 1), alphaView? (show the alpha channel)}",
+            "{scene? (cube|cylinder|hollow_box|inner_box|plane|plane_hi_res|sphere|cloth|material_ball|rounded_cube|rounded_cylinder|sphere_2_tiles|torus|custom), tiling?, uvScale? ([u, v]), physicalSize? (size the material by the graph's physical size), yaw?, pitch?, distance?, target? ([x, y, z] orbit point in mesh radii from its center, within the pan limit preference), focalLength? (mm, 0.01..100), projection? (perspective|orthographic), background? (studio|color|environment; studio is a gray backdrop that darkens toward the corners), backgroundColor? ([r, g, b] linear), overrideResolution?, viewportResolution?, renderResolution? ([width, height]), renderScale? (25|50|100|200 percent), autoClip?, nearClip?, farClip? (scene units; a mesh is 100 across), environment? (studio|sunset|overcast|night), envEnabled?, envRotation?, exposure? (-10..10 stops), ambient? ({enabled?, color?}), light1?, light2? ({enabled?, color?, intensity?, yaw?, pitch?, distance?}), wireframe?, axis?, backfaceCulling?, boundingBox?, grid?, lightHelpers?, vertexTangentSpace?, resolution?, sceneStats?, fps?, renderTime?, showSamples?, materialIndex? (added material, 1 onward), materialName?, parts? (names from the first 64 mesh material groups), shader? (openPbr|blinn|lambert|meshInfo|metallicRoughness|metallicRoughnessCoated|metallicRoughnessSss|specularGlossiness|unlit), technique? (tessellation|parallax), meshInfo? (normal|tangent|binormal|uv|uvTile|vertexColor|position), material? ({parameter: number|[r, g, b]|bool, or null for its default}), channels? ({parameter: bool} switches a parameter and its image on or off), heightScale? (displacement depth in mesh radii, 0..0.5), heightLevel? (height that stays on the surface, 0..1; 0 = rises out), tessellation? (1..8), normalYFlip? (DirectX normal maps; default false/OpenGL), samples? (rays per pixel, 1..16), ambientOcclusion? (rays, 0..32), ambientOcclusionOpacity? (0..1), sss? (the scattering and scattering color outputs drive the subsurface scattering), groundPlane?, pathTracer? (the GPU path tracer: a resting frame keeps adding rays with one diffuse bounce; a moving camera, or a view without a GPU, shows the ray tracer), pathSamples? (rays per pixel it gathers, 1..4096, default 256), groundReflections?, reflectionsOpacity? (0..1), reflectionsRoughness? (0..1; the ground plane's reflections, path tracer only), groundHeight? (scene units above the mesh's lowest point), groundShadowIntensity? (0..1), diagnosticMode? (none|emission|vertexColors|uvs|geometricNormals|interpolatedNormals|shadingNormals|shadingTangents|shadingBitangents|primitives: shown in place of the lit material), shadows? (the point lights cast shadows), shadowSamples? (rays toward each light per point, 1..16; more give softer edges), shadowOpacity? (how much light a shadow takes away, 0..1), displacement?, viewChannels? (rgb|r|g|b), colorSpace? (aces|srgb), transparency? (see through where alpha < 1), alphaView? (show the alpha channel)}",
             always,
             view3d
         ),
         cmd!("view.3d.loadMesh", "Load mesh...", [], None, "{path} shows an OBJ, glTF or GLB mesh in the 3D view (scene \"custom\")", always, load_mesh),
+        cmd!(
+            "view.3d.useResource",
+            "Show in 3D view",
+            [],
+            None,
+            "{resource} shows a 3D resource of the package (OBJ, glTF, GLB) in the 3D view (scene \"custom\")",
+            always,
+            use_resource
+        ),
         cmd!("view.3d.reset", "Reset scene", [], None, "{} back to the saved default view, or the built-in one", always, |s, _| {
             let mut view = s.default_view3d.clone().unwrap_or_default();
             if view.scene == "custom" && s.custom_mesh.is_none() {
                 view.scene = View3d::default().scene;
             }
+
+            crate::view3d_update::validate_parts(s, &view, "view.3d.reset")?;
             s.view3d = view;
             Ok(J::Null)
         }),
-        cmd!("view.previewSize", "Preview size", [], None, "{size: 64..8192, or 0 for full size} caps node outputs while editing", always, preview_size),
         cmd!(
             "library.list",
             "Library",
@@ -118,16 +128,23 @@ fn load_mesh(s: &mut Session, p: &J) -> Result<J> {
     Ok(json!({"name": name, "triangles": tris}))
 }
 
+fn use_resource(s: &mut Session, p: &J) -> Result<J> {
+    const COMMAND: &str = "view.3d.useResource";
+    let name = strp(p, "resource").ok_or_else(|| bad(COMMAND, "`resource` is required"))?;
+    let resource = s.pkg.resource(name).ok_or_else(|| bad(COMMAND, format!("no resource `{name}`")))?;
+    if !resource.is_mesh() {
+        return Err(bad(COMMAND, format!("`{name}` is not a 3D resource")));
+    }
+
+    let (file, bytes) = (resource.file.clone(), resource.bytes.clone());
+    s.load_mesh_bytes(&file, bytes.as_slice())?;
+    let tris = s.custom_mesh.as_ref().map_or(0, |(_, m)| m.triangle_count());
+    Ok(json!({"name": file, "triangles": tris}))
+}
+
 #[cfg(target_arch = "wasm32")]
 fn load_mesh(_: &mut Session, _: &J) -> Result<J> {
     Err(bad("view.3d.loadMesh", "the browser loads meshes with the file picker"))
-}
-
-fn preview_size(s: &mut Session, p: &J) -> Result<J> {
-    let size = u64p(p, "size").ok_or_else(|| bad("view.previewSize", "`size` is required"))?;
-    s.preview_size = if size == 0 { None } else { Some(size.clamp(64, 8192) as u32) };
-    s.dirty = true;
-    Ok(json!({"previewSize": s.preview_size}))
 }
 
 fn library(_: &mut Session, p: &J) -> Result<J> {

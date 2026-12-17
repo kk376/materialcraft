@@ -2,7 +2,8 @@
 //! anything changes, so a rejected parameter leaves the view as it was.
 
 use materialcraft_geom::view::{
-    AmbientLight, Background, ColorSpace, HeightTechnique, MaterialParameter, MaterialValue, MeshInfo, PointLight, Projection, Shader, View3d, ViewChannels,
+    AmbientLight, Background, ColorSpace, DiagnosticMode, HeightTechnique, MaterialParameter, MaterialValue, MeshInfo, PointLight, Projection, Shader, View3d,
+    ViewChannels,
 };
 use serde_json::Value as J;
 
@@ -80,8 +81,59 @@ fn known(id: &str) -> Result<&'static MaterialParameter> {
     MaterialParameter::of(id).ok_or_else(|| rejected(format!("unknown material parameter `{id}`")))
 }
 
+pub(crate) fn validate_parts(session: &Session, view: &View3d, command: &str) -> Result<()> {
+    let Some((_, mesh)) = &session.custom_mesh else { return Ok(()) };
+    let limit = View3d::MAX_MATERIAL_GROUPS;
+    if view.scene != "custom" || mesh.materials.len() <= limit || view.materials.is_empty() {
+        return Ok(());
+    }
+
+    let assigned: std::collections::HashSet<_> = view.materials.iter().flat_map(|material| &material.parts).collect();
+    if mesh.materials[limit..].iter().any(|name| assigned.contains(name)) {
+        return Err(bad(command, format!("added materials can only paint the first {limit} mesh groups")));
+    }
+
+    Ok(())
+}
+
 pub(crate) fn updated(session: &Session, parameters: &J) -> Result<View3d> {
     let mut view = session.view3d.clone();
+
+    // Temporarily swap the selected material into the default fields so both use the same validation
+    let index = match parameters.get("materialIndex") {
+        None => 0,
+        Some(given) => given
+            .as_u64()
+            .and_then(|index| usize::try_from(index).ok())
+            .filter(|&index| index <= view.materials.len())
+            .ok_or_else(|| rejected("`materialIndex` names no material"))?,
+    };
+    view.swap_material(index);
+    if index > 0 {
+        if let Some(name) = strp(parameters, "materialName") {
+            let name = name.trim();
+            if name.is_empty() {
+                return Err(rejected("`materialName` is empty"));
+            }
+
+            view.materials[index - 1].name = name.into();
+        }
+        if let Some(given) = parameters.get("parts") {
+            let parts: Vec<String> = given
+                .as_array()
+                .and_then(|parts| parts.iter().map(|part| part.as_str().map(str::to_string)).collect())
+                .ok_or_else(|| rejected("`parts` is a list of mesh part names"))?;
+
+            // The most recent assignment wins
+            for (other, added) in view.materials.iter_mut().enumerate() {
+                if other != index - 1 {
+                    added.parts.retain(|part| !parts.contains(part));
+                }
+            }
+            view.materials[index - 1].parts = parts;
+            validate_parts(session, &view, COMMAND)?;
+        }
+    }
 
     if let Some(scene) = strp(parameters, "scene") {
         if scene == "custom" && session.custom_mesh.is_none() {
@@ -91,12 +143,22 @@ pub(crate) fn updated(session: &Session, parameters: &J) -> Result<View3d> {
         if scene != "custom" && !SCENES.iter().any(|(id, _)| *id == scene) {
             return Err(rejected(format!("unknown scene `{scene}`")));
         }
+
+        // Added materials belong to the old mesh's parts
+        if view.scene != scene {
+            if index != 0 {
+                return Err(rejected("a scene change removes added materials"));
+            }
+
+            view.materials.clear();
+        }
         view.scene = scene.into();
     }
     if let Some(environment) = strp(parameters, "environment") {
         if !ENVIRONMENTS.iter().any(|(id, _)| *id == environment) {
             return Err(rejected(format!("unknown environment `{environment}`")));
         }
+
         view.environment = environment.into();
     }
     if parameters.get("target").is_some() {
@@ -104,9 +166,13 @@ pub(crate) fn updated(session: &Session, parameters: &J) -> Result<View3d> {
         view.target = session.camera.clamp_target(target.unwrap_or(view.target));
     }
 
-    // Numbers are held in their ranges
+    // Clamp before narrowing so numbers outside the f32 range reach the nearest limit
     let number = |key: &str, current: f32, range: std::ops::RangeInclusive<f32>| {
-        f32p(parameters, key).map_or(current, |given| given.clamp(*range.start(), *range.end()))
+        parameters
+            .get(key)
+            .and_then(J::as_f64)
+            .filter(|given| given.is_finite())
+            .map_or(current, |given| given.clamp(f64::from(*range.start()), f64::from(*range.end())) as f32)
     };
     view.tiling = number("tiling", view.tiling, View3d::REPEATS);
     view.pitch = number("pitch", view.pitch, -89.0..=89.0);
@@ -116,10 +182,19 @@ pub(crate) fn updated(session: &Session, parameters: &J) -> Result<View3d> {
     view.height_level = number("heightLevel", view.height_level, 0.0..=1.0);
     view.focal_length = number("focalLength", view.focal_length, View3d::FOCAL_LENGTH);
     view.tessellation = number("tessellation", view.tessellation, View3d::TESSELLATION);
+    view.ground_height = number("groundHeight", view.ground_height, View3d::GROUND_HEIGHT);
+    view.ground_shadow_intensity = number("groundShadowIntensity", view.ground_shadow_intensity, 0.0..=1.0);
+    view.reflections_opacity = number("reflectionsOpacity", view.reflections_opacity, 0.0..=1.0);
+    view.reflections_roughness = number("reflectionsRoughness", view.reflections_roughness, 0.0..=1.0);
+    view.path_samples = u64p(parameters, "pathSamples").map_or(view.path_samples, |samples| samples.clamp(1, u64::from(View3d::MAX_PATH_SAMPLES)) as u32);
+    view.ambient_occlusion_opacity = number("ambientOcclusionOpacity", view.ambient_occlusion_opacity, 0.0..=1.0);
     view.near_clip = number("nearClip", view.near_clip, View3d::CLIP);
     view.far_clip = number("farClip", view.far_clip, View3d::CLIP).max(view.near_clip);
     view.yaw = f32p(parameters, "yaw").map_or(view.yaw, |yaw| yaw.rem_euclid(360.0));
     view.env_rotation = f32p(parameters, "envRotation").map_or(view.env_rotation, |rotation| rotation.rem_euclid(360.0));
+    view.shadow_opacity = number("shadowOpacity", view.shadow_opacity, 0.0..=1.0);
+    view.shadow_samples =
+        u64p(parameters, "shadowSamples").map_or(view.shadow_samples, |samples| samples.clamp(1, u64::from(View3d::MAX_SHADOW_SAMPLES)) as u32);
     view.samples = u64p(parameters, "samples").map_or(view.samples, |samples| samples.clamp(1, u64::from(View3d::MAX_SAMPLES)) as u32);
     view.ambient_occlusion =
         u64p(parameters, "ambientOcclusion").map_or(view.ambient_occlusion, |rays| rays.min(u64::from(View3d::MAX_AMBIENT_OCCLUSION)) as u32);
@@ -153,8 +228,14 @@ pub(crate) fn updated(session: &Session, parameters: &J) -> Result<View3d> {
         ("resolution", &mut view.show_resolution),
         ("sceneStats", &mut view.scene_stats),
         ("fps", &mut view.fps),
+        ("renderTime", &mut view.render_time),
+        ("showSamples", &mut view.show_samples),
         ("physicalSize", &mut view.physical_size),
         ("shadows", &mut view.shadows),
+        ("groundPlane", &mut view.ground_plane),
+        ("pathTracer", &mut view.path_tracer),
+        ("groundReflections", &mut view.ground_reflections),
+        ("sss", &mut view.sss),
         ("displacement", &mut view.displacement),
     ] {
         *flag = boolp(parameters, key).unwrap_or(*flag);
@@ -165,6 +246,7 @@ pub(crate) fn updated(session: &Session, parameters: &J) -> Result<View3d> {
     view.shader = choice(parameters, "shader", Shader::from_id)?.unwrap_or(view.shader);
     view.technique = choice(parameters, "technique", HeightTechnique::from_id)?.unwrap_or(view.technique);
     view.mesh_info = choice(parameters, "meshInfo", MeshInfo::from_id)?.unwrap_or(view.mesh_info);
+    view.diagnostic_mode = choice(parameters, "diagnosticMode", DiagnosticMode::from_id)?.unwrap_or(view.diagnostic_mode);
     view.view_channels = choice(parameters, "viewChannels", ViewChannels::from_id)?.unwrap_or(view.view_channels);
     view.color_space = choice(parameters, "colorSpace", ColorSpace::from_id)?.unwrap_or(view.color_space);
 
@@ -199,5 +281,6 @@ pub(crate) fn updated(session: &Session, parameters: &J) -> Result<View3d> {
         };
     }
 
+    view.swap_material(index);
     Ok(view)
 }

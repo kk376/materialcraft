@@ -1,38 +1,180 @@
 use craft_texture::{Image, Kind, Limits};
 use materialcraft_core::OutputFormat;
+use rayon::prelude::*;
 use std::sync::Arc;
 
 use super::{
     bitmap, blend,
     coordinates::PixelPlanes,
     footprint::Footprint,
+    gpu_raster::{GpuRaster, TILE_SIDE},
     pattern_stamp::{DrawRun, PatternStamp},
+    raster_bounds::RasterBounds,
+    raster_plan::RasterPlan,
     region::Region,
     shape,
+    stamp_coordinates::StampCoordinates,
 };
-use crate::CookContext;
 use crate::atomic::input_resize::{InputResize, resized_input};
 use crate::function::flush_subnormal;
+use crate::{
+    CookContext,
+    atomic::{BlurExecution, BlurExecutor, MaterialImage, MaterialInput, MaterialPlane},
+};
+use std::sync::atomic::{AtomicBool, Ordering};
 
-const MAX_SAMPLES: u64 = 256_000_000;
+// Keep the existing allowance on smaller images and the same allowed overdraw per pixel on larger ones
+const REFERENCE_SAMPLES: u64 = 256_000_000;
+const REFERENCE_PIXELS: u64 = 2048 * 2048;
 const MAX_STAMP_COPIES: u64 = 1_048_576;
 pub(super) const MIN_STAMP_SIZE: f32 = 1e-8;
 
 pub(super) struct RasterWork {
     pub background: Option<Image>,
+    pub device_background: Option<Arc<MaterialImage>>,
+    pub device_execution: Option<BlurExecution>,
     pub streaming: bool,
     samples_left: u64,
     copies_left: u64,
     mipmaps: bitmap::Mipmaps,
 }
 
+pub(super) fn limits(width: u32, height: u32) -> (u64, u64) {
+    let (width, height) = craft_texture::clamp_size(width, height);
+    let pixels = u64::from(width) * u64::from(height);
+    (REFERENCE_SAMPLES * pixels.max(REFERENCE_PIXELS) / REFERENCE_PIXELS, MAX_STAMP_COPIES)
+}
+
 impl RasterWork {
-    pub fn new() -> Self {
-        Self { background: None, streaming: false, samples_left: MAX_SAMPLES, copies_left: MAX_STAMP_COPIES, mipmaps: bitmap::Mipmaps::new() }
+    pub fn new(width: u32, height: u32) -> Self {
+        let (samples_left, copies_left) = limits(width, height);
+        Self { background: None, device_background: None, device_execution: None, streaming: false, samples_left, copies_left, mipmaps: bitmap::Mipmaps::new() }
+    }
+
+    fn charge_samples(&mut self, samples: u64) -> Result<(), &'static str> {
+        self.samples_left = self.samples_left.checked_sub(samples).ok_or("pattern rendering exceeded its pixel budget")?;
+        Ok(())
     }
 }
 
+pub(super) fn render_gpu(
+    context: &CookContext,
+    background: Option<&MaterialImage>,
+    groups: &[DrawRun<'_>],
+    opacities: &Result<Vec<f32>, String>,
+    format: OutputFormat,
+    executor: &dyn BlurExecutor,
+    cancel: Option<&AtomicBool>,
+    base_level_only: &[bool],
+    runtime_image_selector: bool,
+    work: &mut RasterWork,
+    device_inputs: &[Option<&MaterialImage>],
+) -> Option<(Arc<dyn MaterialPlane>, BlurExecution)> {
+    let (width, height) = craft_texture::clamp_size(context.w, context.h);
+    let kind = if context.b("color_mode") { Kind::Color } else { Kind::Gray };
+    let previous = work.device_background.clone();
+    let source = previous.as_deref().map(MaterialInput::Device).or_else(|| {
+        context
+            .input(0)
+            .map(MaterialInput::Host)
+            .or_else(|| background.map(MaterialInput::Device))
+            .or_else(|| device_inputs.first().copied().flatten().map(MaterialInput::Device))
+    });
+    let mut input_formats = context.input_formats.to_vec();
+    if previous.is_some() {
+        input_formats.resize(input_formats.len().max(1), OutputFormat::U16);
+        input_formats[0] = OutputFormat::F32;
+    }
+    let resize_format = if source.is_some() {
+        let source_format = input_formats.first().copied().unwrap_or(OutputFormat::U16);
+        match (source_format, context.format) {
+            (OutputFormat::F32, _) | (_, OutputFormat::F32) => OutputFormat::F32,
+            (OutputFormat::F16, _) | (_, OutputFormat::F16) => OutputFormat::F16,
+            (OutputFormat::U8, OutputFormat::U8) => OutputFormat::U8,
+            _ => OutputFormat::U16,
+        }
+    } else {
+        format
+    };
+    let mut background = context.v4("background");
+    if kind == Kind::Gray {
+        background[0] = (background[0] + background[1] + background[2]) / 3.0;
+    }
+    if source.is_some_and(|source| source.kind() != kind) {
+        background = [0.0; 4];
+    }
+    background = background.map(flush_subnormal);
+    if !background.iter().all(|value| value.is_finite()) {
+        return None;
+    }
+
+    let batch = GpuRaster {
+        size: [width, height],
+        kind,
+        background,
+        source: source.filter(|source| source.kind() == kind),
+        images: (1..context.inputs.len().max(device_inputs.len()))
+            .map(|i| context.input(i).map(MaterialInput::Host).or_else(|| device_inputs.get(i).copied().flatten().map(MaterialInput::Device)))
+            .collect(),
+        input_formats,
+        resize_format,
+        tiling: context.tiling_axes(),
+        stamps: Vec::new(),
+        tiles: Vec::new(),
+    };
+    let mut plan = RasterPlan::new(batch, executor, cancel);
+    let saved_samples = work.samples_left;
+    let saved_copies = work.copies_left;
+    let planned = draw(context, groups, opacities, false, base_level_only, runtime_image_selector, work, Some(&mut plan), &[]);
+
+    // A declined device job leaves the CPU oracle's work allowances intact
+    let charged_samples = work.samples_left;
+    let charged_copies = work.copies_left;
+    work.samples_left = saved_samples;
+    work.copies_left = saved_copies;
+    planned.ok()?;
+    let result = plan.finish(format)?;
+    work.samples_left = charged_samples;
+    work.copies_left = charged_copies;
+    Some(result)
+}
+
 pub(super) fn render(
+    context: &CookContext,
+    background: Option<&MaterialImage>,
+    groups: &[DrawRun<'_>],
+    opacities: &Result<Vec<f32>, String>,
+    nonfinite_gray_opacity: bool,
+    base_level_only: &[bool],
+    runtime_image_selector: bool,
+    work: &mut RasterWork,
+    device_inputs: &[Option<&MaterialImage>],
+) -> Result<Image, String> {
+    if let Some(previous) = work.device_background.take() {
+        work.background = Some(previous.host().ok_or("pattern accumulator could not be read")?.clone());
+    }
+    let mut inputs = context.inputs.to_vec();
+    if work.background.is_none()
+        && context.input(0).is_none()
+        && let Some(background) = background.or_else(|| device_inputs.first().copied().flatten())
+    {
+        let kind = if context.b("color_mode") { Kind::Color } else { Kind::Gray };
+        if background.kind == kind {
+            if inputs.is_empty() {
+                inputs.push(None);
+            }
+            inputs[0] = Some(background.host().ok_or("pattern background could not be read")?.clone());
+        } else {
+            let (width, height) = craft_texture::clamp_size(context.w, context.h);
+            work.background = Some(Image::filled(width, height, kind, [0.0; 4]));
+        }
+    }
+    let host_context = CookContext { inputs: &inputs, ..*context };
+    draw(&host_context, groups, opacities, nonfinite_gray_opacity, base_level_only, runtime_image_selector, work, None, device_inputs)?
+        .ok_or_else(|| "pattern rasterizer returned no image".into())
+}
+
+fn draw(
     context: &CookContext,
     groups: &[DrawRun<'_>],
     opacities: &Result<Vec<f32>, String>,
@@ -40,21 +182,25 @@ pub(super) fn render(
     base_level_only: &[bool],
     runtime_image_selector: bool,
     work: &mut RasterWork,
-) -> Result<Image, String> {
+    mut plan: Option<&mut RasterPlan<'_>>,
+    device_inputs: &[Option<&MaterialImage>],
+) -> Result<Option<Image>, String> {
     let (width, height) = craft_texture::clamp_size(context.w, context.h);
     let kind = if context.b("color_mode") { Kind::Color } else { Kind::Gray };
-    let background = if let Some(previous) = work.background.take() {
-        previous
+    let background = if plan.is_some() {
+        None
+    } else if let Some(previous) = work.background.take() {
+        Some(previous)
     } else if context.input(0).is_some_and(|image| image.kind() != kind) {
-        Image::filled(width, height, kind, [0.0; 4])
+        Some(Image::filled(width, height, kind, [0.0; 4]))
     } else {
-        resized_input(context, 0, InputResize::PatternBackground).unwrap_or_else(|| {
+        Some(resized_input(context, 0, InputResize::PatternBackground).unwrap_or_else(|| {
             let mut color = context.v4("background");
             if kind == Kind::Gray {
                 color[0] = (color[0] + color[1] + color[2]) / 3.0;
             }
             Image::filled(width, height, kind, color.map(flush_subnormal))
-        })
+        }))
     };
     if groups.iter().all(DrawRun::is_empty) {
         return Ok(background);
@@ -62,11 +208,9 @@ pub(super) fn render(
 
     let channels = kind.channels();
     let opacities = opacities.as_ref().map_err(Clone::clone)?;
-    let integer_sampling = background.integer_sampling();
-    let mut data = Arc::clone(background.shared_data());
-    drop(background);
-
-    let pixels = Arc::make_mut(&mut data);
+    let integer_sampling = background.as_ref().is_some_and(Image::integer_sampling);
+    let mut data = background.map(|image| Arc::clone(image.shared_data()));
+    let mut pixels = data.as_mut().map(Arc::make_mut);
     let render_region = Region::new(context.v4("render_region"))?;
     let span = render_region.period();
     let pixel_size = [span[0] / width as f32, span[1] / height as f32];
@@ -103,7 +247,12 @@ pub(super) fn render(
         // Each shape or bitmap slot draws by filter, then additive before the other blend modes.
         ordered.sort_by_key(|(stamp, _)| draw_order(stamp));
     }
+    let mut coverage = RasterBounds::default();
     for (stamp, selection) in traversal.chain(ordered) {
+        if plan.as_ref().and_then(|plan| plan.cancel).is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err("unsupported device stamp".into());
+        }
+
         if !stamp.center.iter().chain(&stamp.size).chain([&stamp.rotation, &stamp.variation]).all(|value| value.is_finite()) {
             return Err("pattern parameters must be finite".into());
         }
@@ -139,18 +288,37 @@ pub(super) fn render(
         if stamp.pattern != 17 && (authored_alpha.is_nan() || (authored_alpha == 0.0 && stamp.pattern < 256)) {
             continue;
         }
-        let mut texture = if stamp.pattern >= 256 {
+        let filtering = if stamp.filtering == 0 && stamp.pattern >= 256 && base_level_only.get((stamp.pattern - 255) as usize) == Some(&true) {
+            1
+        } else {
+            stamp.filtering
+        };
+        let mut texture = if stamp.pattern >= 256 && plan.is_some() {
+            if plan.as_ref().and_then(|plan| plan.batch.images.get((stamp.pattern - 256) as usize).copied().flatten()).is_none_or(|input| input.kind() != kind)
+            {
+                continue;
+            }
+
+            None
+        } else if stamp.pattern >= 256 {
             let index = (stamp.pattern - 256) as usize + 1;
-            let Some(input) = context.input(index).filter(|image| image.kind() == kind) else { continue };
+            let input = if let Some(image) = context.input(index) {
+                if image.kind() != kind {
+                    continue;
+                }
+
+                image
+            } else if let Some(image) = device_inputs.get(index).copied().flatten().filter(|image| image.kind == kind) {
+                image.host().ok_or("pattern input could not be read")?
+            } else {
+                continue;
+            };
+
             let format = context.input_formats.get(index).copied().unwrap_or(if input.integer_sampling() { OutputFormat::U16 } else { OutputFormat::F32 });
-            let gradients = [
-                [frame.cosine * pixel_size[0] / stamp.size[0], -frame.sine * pixel_size[0] / stamp.size[1]],
-                [frame.sine * pixel_size[1] / stamp.size[0], frame.cosine * pixel_size[1] / stamp.size[1]],
-            ];
+            let gradients = frame.gradients(pixel_size, stamp.size);
             // An automatic read on a texture with only its base level uses bilinear filtering.
             // The original filter selection still determines the order in which the stamps draw.
-            let filtering = if stamp.filtering == 0 && base_level_only.get(index) == Some(&true) { 1 } else { stamp.filtering };
-            Some(bitmap::Sampler::new(input, index, format, filtering, gradients))
+            if plan.is_some() { None } else { Some(bitmap::Sampler::new(input, index, format, filtering, gradients)) }
         } else {
             None
         };
@@ -181,89 +349,130 @@ pub(super) fn render(
                 let center = [x_center, y_center];
                 let bounds = render_region.bounds(center, radius, [width, height]);
                 let [[left, right], [top, bottom]] = bounds;
-                let samples = u64::from(right.saturating_sub(left)) * u64::from(bottom.saturating_sub(top));
+                if left >= right || top >= bottom {
+                    continue;
+                }
+
+                let planes = PixelPlanes::new(&frame, &render_region, center, stamp.size, [width, height]);
+                let samples = coverage.prepare(bounds, planes.as_ref());
+
+                // Bound the edge searches and strip setup even for copies with no covered samples
+                work.charge_samples(samples.max(u64::from((right - left).max(bottom - top))))?;
                 if samples == 0 {
                     continue;
                 }
-                work.samples_left = work.samples_left.checked_sub(samples).ok_or("pattern rendering exceeded its pixel budget")?;
-                let planes = PixelPlanes::new(&frame, &render_region, center, stamp.size, [width, height]);
+
                 if let Some(sampler) = &mut texture {
                     sampler.start_copy();
                 }
-                let [[left, right], [top, bottom]] = planes.as_ref().map_or(bounds, |p| p.clip(bounds));
-                for y in top..bottom {
-                    let row = planes.as_ref().map(|planes| planes.row(y));
-                    for x in left..right {
-                        let local = if let Some(row) = &row {
-                            row(x)
-                        } else {
-                            let point = render_region.point([x, y], [width, height]);
-                            frame.local(point, center, stamp.size)
-                        };
-                        let Some(local) = local else { continue };
+                if let Some(plan) = &mut plan {
+                    let planes = match &planes {
+                        Some(planes) => StampCoordinates::Planes(planes),
+                        None => StampCoordinates::Footprint { frame: &frame, region: &render_region, center },
+                    };
+                    if !channel_tint.iter().all(|value| value.is_finite()) {
+                        return Err("unsupported device tint".into());
+                    }
 
-                        let (foreground, stamp_alpha) = if let Some(sampler) = &mut texture {
-                            let sample = sampler.sample(local, [x, y], planes.as_ref(), &mut work.mipmaps)?.map(flush_subnormal);
-                            if kind == Kind::Gray {
-                                // Store coverage before tinting. Its zero then takes the sign of the opacity.
-                                let coverage = (sample[0] - 1.0) + 1.0;
-                                ([coverage * alpha; 4], 1.0)
+                    plan.add(&coverage, planes, stamp, channel_tint, filtering).ok_or("unsupported device stamp parameters")?;
+                    continue;
+                }
+
+                let [top, bottom] = coverage.rect[1];
+                let paint_row =
+                    |(offset, pixels): (usize, &mut [f32]), mut bitmap: Option<(&mut bitmap::Sampler<'_>, &mut bitmap::Mipmaps)>| -> Result<(), String> {
+                        let y = top + offset as u32;
+                        let [left, right] = coverage.columns(y / TILE_SIDE);
+                        let row = planes.as_ref().map(|planes| planes.row(y));
+                        let span = &mut pixels[left as usize * channels..right as usize * channels];
+                        for (x, target) in (left..right).zip(span.chunks_exact_mut(channels)) {
+                            let local = if let Some(row) = &row {
+                                row(x)
                             } else {
-                                let coverage = sample[3] * alpha;
-                                let image_alpha = if stamp.premultiplied { 1.0 } else { 1.0 - (1.0 - sample[3]) };
-                                let mut color = std::array::from_fn(|i| flush_subnormal(sample[i] * image_alpha) * channel_tint[i]);
-                                color[3] = coverage;
-                                (color, coverage)
-                            }
-                        } else {
-                            let Some((coverage, offset)) = sample_shape(local[0], local[1])? else { continue };
-                            let coverage = flush_subnormal(coverage);
-                            let offset = flush_subnormal(offset);
-                            let color = channel_tint.map(|tint| if tinted_offset { coverage.mul_add(tint, offset) } else { coverage * tint });
-                            (color, color[3])
-                        };
+                                let point = render_region.point([x, y], [width, height]);
+                                frame.local(point, center, stamp.size)
+                            };
+                            let Some(local) = local else { continue };
 
-                        let pixel = (y as usize * width as usize + x as usize) * channels;
-                        let target = pixels.get_mut(pixel..pixel + channels).ok_or("invalid pattern pixel")?;
-                        let stamp_alpha = flush_subnormal(stamp_alpha);
-                        for (channel, target) in target.iter_mut().enumerate() {
-                            let value = flush_subnormal(foreground[channel]);
-                            let background = flush_subnormal(*target);
-                            *target = flush_subnormal(match (kind, stamp.blend) {
-                                (Kind::Color, _) => blend::color(background, value, stamp_alpha, stamp.blend, channel),
-                                (Kind::Gray, 1 | 2) => background.max(value),
-                                (Kind::Gray, _) if value == 0.0 => background,
-                                (Kind::Gray, _) => background + value,
-                            });
-                            if !target.is_finite() {
-                                let undefined_channel = target.is_nan()
-                                    && (authored_alpha.is_nan() || background.is_nan() || (kind == Kind::Color && stamp.color[channel].is_nan()));
-                                if !nonfinite_gray_opacity && !undefined_channel {
-                                    return Err("pattern accumulation overflowed".into());
+                            let (foreground, stamp_alpha) = if let Some((sampler, levels)) = bitmap.as_mut() {
+                                let sample = sampler.sample(local, [x, y], planes.as_ref(), levels)?.map(flush_subnormal);
+                                if kind == Kind::Gray {
+                                    // Store coverage before tinting. Its zero then takes the sign of the opacity.
+                                    let coverage = (sample[0] - 1.0) + 1.0;
+                                    ([coverage * alpha; 4], 1.0)
+                                } else {
+                                    let coverage = sample[3] * alpha;
+                                    let image_alpha = if stamp.premultiplied { 1.0 } else { 1.0 - (1.0 - sample[3]) };
+                                    let mut color = std::array::from_fn(|i| flush_subnormal(sample[i] * image_alpha) * channel_tint[i]);
+                                    color[3] = coverage;
+                                    (color, coverage)
                                 }
-                                // Each stamp reads the preceding stored result. Only the completed blend saturates.
-                                *target = if target.is_nan() { f32::from_bits(0x7fff_ffff) } else { target.clamp(f32::MIN, f32::MAX) };
+                            } else {
+                                let Some((coverage, offset)) = sample_shape(local[0], local[1])? else { continue };
+                                let coverage = flush_subnormal(coverage);
+                                let offset = flush_subnormal(offset);
+                                let color = channel_tint.map(|tint| if tinted_offset { coverage.mul_add(tint, offset) } else { coverage * tint });
+                                (color, color[3])
+                            };
+
+                            let stamp_alpha = flush_subnormal(stamp_alpha);
+                            for (channel, target) in target.iter_mut().enumerate() {
+                                let value = flush_subnormal(foreground[channel]);
+                                let background = flush_subnormal(*target);
+                                *target = flush_subnormal(match (kind, stamp.blend) {
+                                    (Kind::Color, _) => blend::color(background, value, stamp_alpha, stamp.blend, channel),
+                                    (Kind::Gray, 1 | 2) => background.max(value),
+                                    (Kind::Gray, _) if value == 0.0 => background,
+                                    (Kind::Gray, _) => background + value,
+                                });
+                                if !target.is_finite() {
+                                    let undefined_channel = target.is_nan()
+                                        && (authored_alpha.is_nan() || background.is_nan() || (kind == Kind::Color && stamp.color[channel].is_nan()));
+                                    if !nonfinite_gray_opacity && !undefined_channel {
+                                        return Err("pattern accumulation overflowed".into());
+                                    }
+                                    // Each stamp reads the preceding stored result. Only the completed blend saturates.
+                                    *target = if target.is_nan() { f32::from_bits(0x7fff_ffff) } else { target.clamp(f32::MIN, f32::MAX) };
+                                }
                             }
                         }
+                        Ok(())
+                    };
+                let stride = width as usize * channels;
+                let pixels = pixels.as_deref_mut().ok_or("missing pattern background")?;
+                let rows = &mut pixels[top as usize * stride..bottom as usize * stride];
+                // A stamp blends into independent rows, but overlapping stamps must finish in order.
+                // Bitmap sampling also updates a per-copy sampler and its shared mip cache.
+                const PARALLEL_SAMPLES: u64 = 64 * 1024;
+                if texture.is_none() && samples >= PARALLEL_SAMPLES {
+                    rows.par_chunks_mut(stride).enumerate().try_for_each(|row| paint_row(row, None))?;
+                } else {
+                    for row in rows.chunks_mut(stride).enumerate() {
+                        paint_row(row, texture.as_mut().map(|sampler| (sampler, &mut work.mipmaps)))?;
                     }
                 }
             }
         }
     }
 
-    Image::from_data(width, height, kind, data, &Limits::default()).map(|image| image.with_integer_sampling(integer_sampling)).map_err(|e| e.to_string())
+    data.map(|data| {
+        Image::from_data(width, height, kind, data, &Limits::default()).map(|image| image.with_integer_sampling(integer_sampling)).map_err(|e| e.to_string())
+    })
+    .transpose()
 }
 
 pub(super) fn depth_opacities(roughness: f32, max_depth: u32, opacity: f32) -> Result<Vec<f32>, String> {
-    // Match the depth allocation cap to the 4096-node acyclic traversal limit
-    if max_depth >= 4096 || !roughness.is_finite() || roughness < 0.0 {
-        return Err("pattern roughness must be finite and nonnegative, with depth below 4096".into());
+    if !roughness.is_finite() || roughness < 0.0 {
+        return Err("pattern roughness must be finite and nonnegative".into());
     }
 
-    let count = max_depth + 1;
+    let count = usize::try_from(max_depth).ok().and_then(|depth| depth.checked_add(1)).ok_or("pattern depth exceeds the address space")?;
+    let mut weights = Vec::new();
+    weights.try_reserve_exact(count).map_err(|e| e.to_string())?;
     // A zero roughness gives every visited depth the full opacity.
     if roughness == 0.0 {
-        return Ok(vec![opacity; count as usize]);
+        weights.resize(count, opacity);
+        return Ok(weights);
     }
 
     // Round the geometric endpoint before subtracting it, particularly near unit roughness.
@@ -275,5 +484,24 @@ pub(super) fn depth_opacities(roughness: f32, max_depth: u32, opacity: f32) -> R
     };
 
     // Each child inherits its parent's stored opacity, including the global multiplier.
-    Ok(std::iter::successors(Some(first_weight * opacity), |parent| Some(parent * roughness)).take(count as usize).collect())
+    weights.extend(std::iter::successors(Some(first_weight * opacity), |parent| Some(parent * roughness)).take(count));
+    Ok(weights)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RasterWork;
+
+    #[test]
+    fn increasing_resolution_preserves_allowed_stamp_coverage() {
+        for (width, height) in [(2048, 2048), (4096, 4096), (8192, 2048)] {
+            let area = u64::from(width) * u64::from(height);
+            let mut work = RasterWork::new(width, height);
+            // The same pattern can visit overlapping stamp bounds many times at either resolution
+            for _ in 0..32 {
+                work.charge_samples(area).unwrap();
+            }
+            assert!(work.charge_samples(128 * area).is_err());
+        }
+    }
 }

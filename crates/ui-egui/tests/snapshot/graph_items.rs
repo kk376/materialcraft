@@ -8,8 +8,14 @@ fn toolbar_can_select_small_rectangular_parents() {
     let app = MaterialCraftApp::headless(materialcraft_engine::new_session(), UiState::default());
     let mut harness = harness(app, 1600.0, 960.0);
     settle(&mut harness, 4);
+    assert!(harness.state().ui.parent_size_linked);
+    harness.get(By::new().role(Role::Button).label("Lock parent width and height")).click();
+    settle(&mut harness, 2);
+    assert!(!harness.state().ui.parent_size_linked);
     for (axis, pixels) in [("Parent width", "1"), ("Parent height", "8")] {
         harness.get(By::new().role(Role::ComboBox).label(axis)).click();
+        settle(&mut harness, 2);
+        harness.get_by_label(pixels).scroll_to_me();
         settle(&mut harness, 2);
         harness.get_by_label(pixels).click();
         settle(&mut harness, 3);
@@ -29,7 +35,7 @@ fn graph_properties_can_change_seed_inheritance() {
     settle(&mut harness, 4);
     harness.get(By::new().role(Role::Button).label("Random seed inheritance: Relative to input")).click();
     settle(&mut harness, 2);
-    harness.get(By::new().role(Role::Button).label("Absolute")).click();
+    harness.get(By::new().role(Role::MenuItem).label("Absolute")).click();
     settle(&mut harness, 3);
     assert_eq!(harness.state().session.graph().unwrap().seed_mode, materialcraft_engine::core::ParameterInheritance::Absolute);
     harness.get(By::new().role(Role::Slider).label("Random seed")).click();
@@ -78,7 +84,7 @@ fn navigation_pin_library_drop_and_properties_in_every_canvas() {
         assert_eq!(target.items(&harness.state().session).unwrap().pins.len(), 1, "{kind}");
         let input = By::new().role(Role::TextInput).label("Navigation Pin description");
         assert!(harness.query(input.clone()).is_some(), "{kind}");
-        assert!(harness.ctx.text_edit_focused(), "new pin description must receive focus: {kind}");
+        assert!(harness.get(input.clone()).is_focused(), "new pin description must receive focus: {kind}");
         harness.event(Event::ModifiersChanged(Modifiers::COMMAND));
         harness.event(Event::Key { key: Key::A, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND });
         harness.step();
@@ -87,9 +93,13 @@ fn navigation_pin_library_drop_and_properties_in_every_canvas() {
         harness.event(Event::Text("Review checkpoint".into()));
         settle(&mut harness, 3);
         assert_eq!(target.items(&harness.state().session).unwrap().pins[0].name, "Review checkpoint", "{kind}");
+        harness.state_mut().session.undo();
+        assert_ne!(target.items(&harness.state().session).unwrap().pins[0].name, "Review checkpoint", "typing is one undo step: {kind}");
+        harness.state_mut().session.redo();
+        assert_eq!(target.items(&harness.state().session).unwrap().pins[0].name, "Review checkpoint", "redo restores the description: {kind}");
         save(&mut harness, &directory, &format!("navigation-pin-{kind}"));
 
-        let marker = harness.state().graph.pins[0].1.left_center() + vec2(6.0, 0.0);
+        let marker = harness.state().graph.pins.first().map(|pin| pin.1.left_center() + vec2(6.0, 0.0)).unwrap();
         harness.event(Event::PointerMoved(marker));
         harness.step();
         for pressed in [true, false] {

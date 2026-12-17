@@ -19,7 +19,7 @@ fn curve(context: &CookContext) -> CookResult {
     Ok(vec![image.map(image.kind(), |p| if image.is_gray() { [lookup(p[0]); 4] } else { [lookup(p[0]), lookup(p[1]), lookup(p[2]), p[3]] })])
 }
 
-fn lookup_table(curve: &Curve) -> Result<Image, String> {
+pub(super) fn lookup_table(curve: &Curve) -> Result<Image, String> {
     let step = 1.0 / (TABLE_WIDTH - 1) as f32;
     let position = |i: usize| i as f32 * step;
     let mut entries = Vec::with_capacity(TABLE_WIDTH);

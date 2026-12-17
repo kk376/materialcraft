@@ -101,12 +101,13 @@ fn radiance(name: &str, d: Vec3) -> Vec3 {
             base + SoftBox { az: 20.0, el: 15.0, hw: 10.0, hh: 10.0, color: Vec3::new(0.4, 1.6, 4.0) }.eval(d)
                 + SoftBox { az: -110.0, el: 10.0, hw: 12.0, hh: 8.0, color: Vec3::new(4.0, 0.8, 1.6) }.eval(d)
         }
-        // "Studio Soft" (default)
+
+        // A low, off-center key separates adjacent faces without washing out the material
         _ => {
-            let base = sky(d, Vec3::new(0.5, 0.52, 0.56), Vec3::new(0.32, 0.32, 0.33), Vec3::new(0.08, 0.075, 0.07));
-            base + SoftBox { az: 40.0, el: 35.0, hw: 28.0, hh: 20.0, color: Vec3::new(5.5, 5.2, 4.8) }.eval(d)
-                + SoftBox { az: -125.0, el: 20.0, hw: 35.0, hh: 22.0, color: Vec3::new(1.1, 1.25, 1.5) }.eval(d)
-                + SoftBox { az: 175.0, el: 55.0, hw: 8.0, hh: 25.0, color: Vec3::new(3.0, 3.0, 3.0) }.eval(d)
+            let base = sky(d, Vec3::new(0.14, 0.145, 0.16), Vec3::new(0.14, 0.14, 0.145), Vec3::new(0.04, 0.0375, 0.035));
+            base + SoftBox { az: -5.0, el: 18.0, hw: 28.0, hh: 20.0, color: Vec3::new(2.75, 2.6, 2.4) }.eval(d)
+                + SoftBox { az: -170.0, el: 15.0, hw: 35.0, hh: 22.0, color: Vec3::new(0.45, 0.5, 0.6) }.eval(d)
+                + SoftBox { az: 130.0, el: 55.0, hw: 8.0, hh: 25.0, color: Vec3::new(0.9, 0.9, 0.9) }.eval(d)
         }
     }
 }

@@ -66,9 +66,9 @@ fn failed_materialx_reexport_preserves_the_last_complete_material() {
     run(dir, &["new", "pbr", "source.sbs", "--name", "Oak", "--size", "32"]);
     let export = |folder, size| run(dir, &["export", "source.sbs", folder, "--profile", "materialx", "--size", size]);
     let first = export("material", "32");
-    let added = run(dir, &["run", "source.sbs", "graph.node.add", r#"{"def":"output","params":{"identifier":"extra"}}"#, "-o", "source.sbs"]);
+    let added = run(dir, &["run", "source.sbs", "graph.node.add", r#"{"def":"output","params":{"identifier":"extra"}}"#, "-o", "source.sbs", "--in-place"]);
     let wire = json!({"from":1,"to":added["id"],"toPort":"input"}).to_string();
-    run(dir, &["run", "source.sbs", "graph.connect", &wire, "-o", "source.sbs"]);
+    run(dir, &["run", "source.sbs", "graph.connect", &wire, "-o", "source.sbs", "--in-place"]);
     let next = export("reference", "64");
     let material = dir.join("material");
     let original_files: Vec<_> = first["maps"]
@@ -97,5 +97,21 @@ fn failed_materialx_reexport_preserves_the_last_complete_material() {
     assert_eq!(std::fs::read(material.join("material.mtlx")).unwrap(), document);
     for (name, bytes) in original_files {
         assert_eq!(std::fs::read(material.join(name)).unwrap(), bytes, "{name}");
+    }
+}
+
+#[test]
+fn headless_mcp_requires_both_workspace_roots_at_startup() {
+    let temp = tempfile::tempdir().unwrap();
+    let cli = env!("CARGO_BIN_EXE_materialcraft-cli");
+    for root in [None, Some("--automation-read-root"), Some("--automation-write-root")] {
+        let mut child = std::process::Command::new(cli);
+        child.args(["mcp", "--headless"]);
+        if let Some(flag) = root {
+            child.arg(flag).arg(temp.path());
+        }
+        let output = child.output().unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("requires both"));
     }
 }

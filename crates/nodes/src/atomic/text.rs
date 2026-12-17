@@ -171,14 +171,24 @@ fn layout(context: &CookContext, text: &str) -> Vec<CapsuleSegment> {
     segments
 }
 
-fn text(context: &CookContext) -> CookResult {
+fn raster(context: &CookContext, max_bin: usize) -> Result<CapsuleRaster, String> {
     if !context.text("fontdata").is_empty() {
         return Err(format!("font resource `{}` is unavailable", context.text("fontdata")));
     }
 
     let text: String = context.text("text").replace("\\n", "\n").chars().take(MAX_CHARS).collect();
     let radius = 0.7 * context.f("fontsize").max(0.0) * context.h as f32 / 16.0;
-    let raster = CapsuleRaster::new(layout(context, &text), radius, context.w, context.h, context.tile);
+    CapsuleRaster::try_new(layout(context, &text), radius, context.w, context.h, context.tile, max_bin)
+        .ok_or_else(|| "too many overlapping text strokes".into())
+}
+
+pub(super) fn gpu_geometry(context: &CookContext) -> Option<Vec<u32>> {
+    // Limit both the per-pixel shader loop and storage across the 128² bins
+    raster(context, 512).ok()?.text_geometry()
+}
+
+fn text(context: &CookContext) -> CookResult {
+    let raster = raster(context, usize::MAX)?;
     Ok(vec![composite_text(context, |x, y| raster.coverage(x as f32 + 0.5, y as f32 + 0.5))])
 }
 
@@ -200,6 +210,36 @@ mod tests {
         for c in ('A'..='Z').chain('a'..='z').chain('0'..='9') {
             assert!(GLYPHS.iter().any(|(g, _)| *g == c), "{c} missing");
         }
+    }
+
+    #[test]
+    fn text_pass_declines_package_fonts_and_excessive_overlap() {
+        let definition = find("text").unwrap();
+        let vars = BTreeMap::new();
+        let geometry = |text: &str, font: &str| {
+            use materialcraft_core::Value;
+            let controls = BTreeMap::from([
+                ("text".into(), Value::Text(text.into())),
+                ("fontdata".into(), Value::Text(font.into())),
+                ("matrix".into(), Value::Float4([0.0; 4])),
+            ]);
+            let params = resolve_params(definition, &controls);
+            gpu_geometry(&CookContext {
+                w: 64,
+                h: 64,
+                seed: 0,
+                format: materialcraft_core::OutputFormat::U16,
+                tile: true,
+                inputs: &[],
+                input_formats: &[],
+                params: &params,
+                resource: &|_| None,
+                vars: &vars,
+            })
+        };
+        assert!(geometry("A", "").is_some());
+        assert!(geometry("A", "font").is_none());
+        assert!(geometry(&"W".repeat(MAX_CHARS), "").is_none());
     }
 
     #[test]
